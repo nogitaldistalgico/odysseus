@@ -121,6 +121,9 @@ try:
 except Exception as e:
     _root_logger.warning(f"Failed to initialize file logging handler (falling back to console-only): {e}")
 
+from src.log_url_filter import install_log_url_filter
+install_log_url_filter()
+
 logger = logging.getLogger(__name__)
 
 # ========= APP =========
