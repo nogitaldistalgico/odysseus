@@ -17,10 +17,12 @@ from src.auth_helpers import get_current_user, effective_user
 from src.constants import STUDIO_MEDIA_DIR, STUDIO_CHARACTERS_DIR, STUDIO_THUMBNAIL_DIR, UPLOAD_DIR
 from src.settings import load_settings, get_user_setting
 from src.upload_limits import STUDIO_UPLOAD_MAX_BYTES, read_upload_limited
+from src.upload_handler import is_valid_upload_id
+from src.tool_utils import get_upload_handler
 from routes.studio.studio_helpers import (
     _owner_filter, _media_to_dict, get_openrouter_api_key, require_studio_privilege,
     is_local_model_id, local_api_base, local_job_headers, local_studio_models, local_targets,
-    resolve_local_photo_model, resolve_local_video_model,
+    resolve_local_photo_model, resolve_local_video_model, _local_catalog,
 )
 from routes.studio.studio_preprocess import (
     get_model_constraints, preprocess_reference_image, validate_payload_params,
@@ -181,7 +183,8 @@ def _resolve_media_path(file_id: str, owner: Optional[str] = None) -> str:
 
     Studio-generated media is resolvable too (by media id or filename), which
     is what lets a library item be used as a reference for the next
-    generation. That lookup is owner-scoped when *owner* is given.
+    generation. That lookup is owner-scoped when *owner* is given, and so are
+    uploads: a user only gets their own.
     """
     # A reference is a single filesystem name — never a path.
     if not file_id or file_id in (".", "..") or os.path.basename(file_id) != file_id:
@@ -203,19 +206,36 @@ def _resolve_media_path(file_id: str, owner: Optional[str] = None) -> str:
     finally:
         db.close()
 
-    # 2) Uploads. Mirrors _resolve_upload_path in routes/upload_routes.py.
-    direct = os.path.join(UPLOAD_DIR, file_id)
-    if os.path.isfile(direct) and _path_inside(UPLOAD_DIR, direct):
-        return direct
-
-    for root, _dirs, files in os.walk(UPLOAD_DIR, followlinks=False):
-        if file_id in files:
-            path = os.path.join(root, file_id)
-            if os.path.isfile(path) and _path_inside(UPLOAD_DIR, path):
-                return path
+    # 2) Uploads, only ones listed in the upload index. That also keeps the
+    # index itself (uploads.json) and cache files from becoming a reference.
+    if is_valid_upload_id(file_id):
+        path = _owned_upload_path(file_id, owner) if owner else _any_upload_path(file_id)
+        if path and os.path.isfile(path) and _path_inside(UPLOAD_DIR, path):
+            return path
 
     raise HTTPException(404, "Base media file not found")
 
+
+def _owned_upload_path(file_id: str, owner: str) -> Optional[str]:
+    """The upload's path if the upload index says it belongs to *owner*. Same
+    rule as GET /api/upload/{id}, without its administrator override."""
+    handler = get_upload_handler()
+    if handler is None:
+        return None
+    info = handler.resolve_upload(file_id, owner=owner, allow_admin=False)
+    return info.get("path") if info else None
+
+
+def _any_upload_path(file_id: str) -> Optional[str]:
+    """Without a username only the single-user modes exist, where every upload
+    is the operator's own. Mirrors _resolve_upload_path in upload_routes.py."""
+    direct = os.path.join(UPLOAD_DIR, file_id)
+    if os.path.isfile(direct):
+        return direct
+    for root, _dirs, files in os.walk(UPLOAD_DIR, followlinks=False):
+        if file_id in files:
+            return os.path.join(root, file_id)
+    return None
 
 def _get_base64_data_url(file_id: str, owner: Optional[str] = None) -> str:
     """Read a media file and return it as a base64 data-URL (unchanged)."""
@@ -280,6 +300,9 @@ CACHE_TTL = 3600  # 1 hour
 _studio_models_error_time = 0.0
 STUDIO_MODELS_ERROR_TTL = 60.0
 _studio_models_lock = asyncio.Lock()
+# Photo models whose listing states input_references.max. The public
+# max_image_references guesses 1 when it doesn't; a guess must not cut images.
+_declared_photo_ref_limits: Dict[str, int] = {}
 
 @router.get("/api/studio/models")
 async def get_studio_models(request: Request):
@@ -345,6 +368,7 @@ _STUDIO_MODELS_FALLBACK = {
 
 async def _fetch_studio_models():
     global _studio_models_cache, _studio_models_cache_time, _studio_models_error_time
+    global _declared_photo_ref_limits
     try:
         async with httpx.AsyncClient(timeout=15) as client:
             img_resp, vid_resp, vid_constraints_resp, img_constraints_resp = await asyncio.gather(
@@ -369,6 +393,7 @@ async def _fetch_studio_models():
             # Photo models — parse exact capabilities
             # ----------------------------------------------------------
             photos = []
+            declared_limits: Dict[str, int] = {}
             for m in img_resp.json().get("data", []):
                 mid = m["id"]
                 c = img_constraints_by_id.get(mid, {})
@@ -381,6 +406,8 @@ async def _fetch_studio_models():
                 # Check for input_references in supported_parameters
                 input_refs = c.get("input_references", {})
                 max_refs = input_refs.get("max")
+                if isinstance(max_refs, int):
+                    declared_limits[mid] = max_refs
                 
                 if max_refs is not None:
                     supports_character = max_refs > 0
@@ -504,6 +531,7 @@ async def _fetch_studio_models():
                 
                 videos.append(entry)
                 
+            _declared_photo_ref_limits = declared_limits
             _studio_models_cache = {
                 "photo": photos,
                 "video": videos
@@ -656,13 +684,51 @@ def get_studio_media(request: Request, filename: str):
     finally:
         db.close()
 
-async def _apply_character_references(prompt: str, character_ids: List[str], db, refs: List[Dict], suffix: Optional[str] = None, mapping_template: Optional[str] = None, use_s3: bool = False, owner: Optional[str] = None) -> str:
+async def _openrouter_photo_ref_limit(model_id: str) -> Optional[int]:
+    """The reference-image limit OpenRouter states for a photo model, or None
+    when it states none. Its video listing has no such field, so video
+    requests are sent as they are."""
+    await _openrouter_studio_models()
+    return _declared_photo_ref_limits.get(model_id)
+
+
+def _images_per_character(available: List[int], attached: int, max_refs: Optional[int]) -> List[int]:
+    """How many of each character's *available* images fit next to the
+    *attached* references. The free slots are dealt out one at a time, so every
+    character keeps a share. A limit of None or 0 means unknown.
+
+    A character whose images would all be cut raises: the generation would
+    be paid for and show a stranger.
+    """
+    if not max_refs or max_refs < 0:
+        return list(available)
+    free = max(max_refs - attached, 0)
+    if sum(1 for count in available if count) > free:
+        raise HTTPException(
+            400,
+            f"This model accepts at most {max_refs} reference image(s), which leaves no room "
+            "for every selected character. Remove references or characters, or pick another model.",
+        )
+    quota = [0] * len(available)
+    while free and quota != available:
+        for i, count in enumerate(available):
+            if free and quota[i] < count:
+                quota[i] += 1
+                free -= 1
+    return quota
+
+
+async def _apply_character_references(prompt: str, character_ids: List[str], db, refs: List[Dict], suffix: Optional[str] = None, mapping_template: Optional[str] = None, use_s3: bool = False, owner: Optional[str] = None, max_refs: Optional[int] = None) -> str:
     """Replaces character names in the prompt with pseudonyms and appends their images to refs.
 
     The character lookup is owner-scoped: without it any studio user could pull
     another user's characters — and therefore their reference face images —
     into their own generation payload just by passing the id.
+
+    *max_refs* is the model's reference-image limit. Character images are
+    thinned out to fit it; references already in *refs* are never dropped.
     """
+    import json
     import re
     import string
     
@@ -681,6 +747,13 @@ async def _apply_character_references(prompt: str, character_ids: List[str], db,
     had_scene_reference = len(refs) > 0
 
     meta_instructions = []
+
+    char_images = []
+    for char in chars:
+        names = json.loads(char.images_json) if char.images_json else []
+        paths = [os.path.join(STUDIO_CHARACTERS_DIR, char.id, name) for name in names]
+        char_images.append([(name, path) for name, path in zip(names, paths) if os.path.exists(path)])
+    quota = _images_per_character([len(images) for images in char_images], len(refs), max_refs)
     
     for i, char in enumerate(chars):
         pseudo = f"[Person {string.ascii_uppercase[i]}]"
@@ -690,44 +763,40 @@ async def _apply_character_references(prompt: str, character_ids: List[str], db,
         prompt = pattern.sub(pseudo, prompt)
         
         # Load images
-        import json
-        images = json.loads(char.images_json) if char.images_json else []
         start_idx = len(refs) + 1
         
-        for img_filename in images:
-            filepath = os.path.join(STUDIO_CHARACTERS_DIR, char.id, img_filename)
-            if os.path.exists(filepath):
-                with open(filepath, "rb") as f:
-                    raw_bytes = f.read()
+        for img_filename, filepath in char_images[i][:quota[i]]:
+            with open(filepath, "rb") as f:
+                raw_bytes = f.read()
+            
+            # Downscale character images to prevent massive JSON payloads that cause timeouts
+            processed_bytes = preprocess_reference_image(raw_bytes, {})
+            
+            if use_s3:
+                import tempfile
+                from src.s3_utils import upload_video_and_get_presigned_url
+                ext = ".png" if processed_bytes is not raw_bytes else os.path.splitext(filepath)[1]
+                with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
+                    tmp.write(processed_bytes)
+                    tmp_path = tmp.name
+                object_name = f"studio_chars/{char.id}_{img_filename}_preprocessed{ext}"
+                try:
+                    url = await upload_video_and_get_presigned_url(tmp_path, object_name, expiration=300)
+                finally:
+                    os.remove(tmp_path)
+            else:
+                b64_data = base64.b64encode(processed_bytes).decode('utf-8')
+                mime_type, _ = mimetypes.guess_type(filepath)
+                if not mime_type:
+                    mime_type = "image/png"
+                url = f"data:{mime_type};base64,{b64_data}"
                 
-                # Downscale character images to prevent massive JSON payloads that cause timeouts
-                processed_bytes = preprocess_reference_image(raw_bytes, {})
-                
-                if use_s3:
-                    import tempfile
-                    from src.s3_utils import upload_video_and_get_presigned_url
-                    ext = ".png" if processed_bytes is not raw_bytes else os.path.splitext(filepath)[1]
-                    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
-                        tmp.write(processed_bytes)
-                        tmp_path = tmp.name
-                    object_name = f"studio_chars/{char.id}_{img_filename}_preprocessed{ext}"
-                    try:
-                        url = await upload_video_and_get_presigned_url(tmp_path, object_name, expiration=300)
-                    finally:
-                        os.remove(tmp_path)
-                else:
-                    b64_data = base64.b64encode(processed_bytes).decode('utf-8')
-                    mime_type, _ = mimetypes.guess_type(filepath)
-                    if not mime_type:
-                        mime_type = "image/png"
-                    url = f"data:{mime_type};base64,{b64_data}"
-                    
-                refs.append({
-                    "type": "image_url",
-                    "image_url": {
-                        "url": url
-                    }
-                })
+            refs.append({
+                "type": "image_url",
+                "image_url": {
+                    "url": url
+                }
+            })
         end_idx = len(refs)
         
         if start_idx <= end_idx:
@@ -910,7 +979,7 @@ def _vetted_local_url(base: str, url: Optional[str]) -> Optional[str]:
     return url if ok else None
 
 
-async def _photo_references(db, req: PhotoGenRequest, user):
+async def _photo_references(db, req: PhotoGenRequest, user, max_refs: Optional[int] = None):
     """``(prompt, input_references)`` for a photo request: base_media_id and
     media_references plus character images, all as base64 data URLs, with
     the character pseudonyms applied to the prompt."""
@@ -950,7 +1019,7 @@ async def _photo_references(db, req: PhotoGenRequest, user):
         prompt = await _apply_character_references(
             prompt, req.character_ids, db, refs, 
             req.character_prompt_suffix, req.character_mapping_template,
-            owner=user,
+            owner=user, max_refs=max_refs,
         )
     return prompt, refs
 
@@ -967,7 +1036,8 @@ async def _openrouter_photo(client, db, req: PhotoGenRequest, target_model: str,
         "X-OpenRouter-Title": "Odysseus Studio"
     }
     
-    prompt, refs = await _photo_references(db, req, user)
+    max_refs = await _openrouter_photo_ref_limit(target_model) if req.character_ids else None
+    prompt, refs = await _photo_references(db, req, user, max_refs)
     payload = {
         "model": target_model,
         "prompt": prompt,
@@ -1014,7 +1084,12 @@ async def _prepare_local_photo(db, req: PhotoGenRequest, target_model: str, user
     """
     ep, model = resolve_local_photo_model(db, target_model, user)
     base, headers = local_api_base(ep, user)
-    prompt, refs = await _photo_references(db, req, user)
+    max_refs = None
+    if req.character_ids:
+        entry = (await _local_catalog(base, headers)).get(model) or {}
+        declared = entry.get("max_image_references")
+        max_refs = declared if isinstance(declared, int) else None
+    prompt, refs = await _photo_references(db, req, user, max_refs)
 
     payload: Dict[str, Any] = {
         "model": model,
