@@ -31,6 +31,17 @@ Modelle können interaktive Widgets als ```` ```widget ````-Fence ausgeben. Gere
 
 Lokale Bild- und Video-Endpunkte (ModelEndpoint `model_type` „image“) erscheinen als `local/<endpoint_id>/<model>`. Die Fähigkeiten kommen von `GET /models` bzw. `/videos/models` des Endpunkts. Lokale Fotos laufen als Hintergrund-Jobs (`job_status` „pending“, Abfrage über `/api/studio/jobs/{id}`), Videos über `<base>/videos`. Code: `routes/studio/studio_routes.py`, `routes/studio/studio_helpers.py`.
 
+## Media Studio: Referenzbilder
+
+- Als Vorlage gelten eigene Studio-Medien und Uploads aus dem Upload-Index. Angemeldete Nutzer bekommen nur ihre eigenen Uploads, ohne Administrator-Ausnahme. Ohne Benutzernamen (Einzelnutzer-Betrieb) gibt es keine Besitzerprüfung. Code: `_resolve_media_path` in `routes/studio/studio_routes.py`.
+- Bei Fotomodellen, die ein Limit für Referenzbilder nennen (OpenRouter `input_references.max`, lokal `max_image_references`), werden Charakterbilder gleichmäßig gekürzt. Selbst angehängte Referenzen bleiben. Bliebe für einen Charakter kein Bild, antwortet die Route mit 400. Videomodelle: OpenRouter nennt kein Limit, es wird nicht gekürzt.
+
+Tests: `tests/test_studio_reference_guards.py`.
+
+## Logs ohne geheime URL-Pfade
+
+Ausgehende URLs erscheinen in den Logs nur mit Schema, Host, Port und den Pfadsegmenten bekannter APIs. Alle anderen Segmente werden zu `***`, Zugangsdaten und Query-Werte entfallen. Grund: Manche MCP-Server weisen sich über ein geheimes Pfadsegment aus. Der Filter hängt an einzelnen Loggern (`_LOGGERS`). Schreibt eine neue Bibliothek oder ein neues Modul URLs, kommt ihr Logger dort dazu. Fehlt bei der Fehlersuche ein harmloses Segment, gehört es in `_SAFE_SEGMENTS`. Code: `src/log_url_filter.py`, Aufruf in `app.py`. Tests: `tests/test_log_url_filter.py`.
+
 ## Fitness-Coach
 
 Daten unter `data/users/<user>/fitness_data` (`FITNESS_DATA_DIR`). Der Agent darf dieses Verzeichnis lesen. Code: `services/fitness/`.
