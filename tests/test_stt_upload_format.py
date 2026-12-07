@@ -17,11 +17,13 @@ from services.stt.stt_service import STTService, stt_upload_part
         ("recording.m4a", "audio/x-m4a", ("audio.m4a", "audio/mp4")),
         ("recording.m4a", None, ("audio.m4a", "audio/mp4")),
         ("audio.webm", "audio/webm;codecs=opus", ("audio.webm", "audio/webm")),
-        # Safari records mp4 but the web UI names every blob "audio.webm".
+        # A client may keep a generic "audio.webm" name for other formats.
         ("audio.webm", "audio/mp4", ("audio.m4a", "audio/mp4")),
         ("voice.WAV", "application/octet-stream", ("audio.wav", "audio/wav")),
         (None, None, ("audio.webm", "audio/webm")),
         ("notes.txt", "text/plain", ("audio.webm", "audio/webm")),
+        # Raw AAC is not an m4a container; fall back to the file name.
+        ("clip.mp3", "audio/aac", ("audio.mp3", "audio/mpeg")),
     ],
 )
 def test_upload_part_picks_real_format(filename, content_type, expected):

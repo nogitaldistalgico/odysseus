@@ -31,7 +31,6 @@ _STT_MIME_TO_EXT = {
     "audio/mp4": "m4a",
     "audio/m4a": "m4a",
     "audio/x-m4a": "m4a",
-    "audio/aac": "m4a",
     "video/mp4": "mp4",
     "audio/mpeg": "mp3",
     "audio/mp3": "mp3",
@@ -47,9 +46,9 @@ _STT_MIME_TO_EXT = {
 def stt_upload_part(filename: Optional[str] = None, content_type: Optional[str] = None) -> tuple[str, str]:
     """Return (filename, mime) for the transcription upload.
 
-    The content type wins over the name, because browsers name every
-    recording "audio.webm" even when Safari records mp4. The client's own
-    file name is never forwarded, only a generic "audio.<ext>".
+    The content type wins over the name, because clients may keep a generic
+    name such as "audio.webm" for any format. The client's own file name is
+    never forwarded, only a generic "audio.<ext>".
     """
     mime = (content_type or "").split(";", 1)[0].strip().lower()
     ext = _STT_MIME_TO_EXT.get(mime)
