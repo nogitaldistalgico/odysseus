@@ -1779,6 +1779,8 @@ def test_selected_endpoint_id_wins_over_route_equality_scan(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_chat_stream_threads_form_endpoint_id_to_descriptor_builder(monkeypatch):
+    # Fork: the endpoint route guard has its own tests (test_endpoint_route_guard.py).
+    monkeypatch.setattr(chat_routes, "guard_selected_route", lambda *args, **kwargs: None)
     captured = {}
     endpoint = _chat_stream_endpoint(monkeypatch, "chat", captured)
     seen = []
@@ -1840,6 +1842,8 @@ async def test_model_reconciliation_clears_stale_thinking_toggle(monkeypatch):
 async def test_nonstream_chat_threads_request_endpoint_id_to_descriptor_builder(
     monkeypatch,
 ):
+    # Fork: the endpoint route guard has its own tests (test_endpoint_route_guard.py).
+    monkeypatch.setattr(chat_routes, "guard_selected_route", lambda *args, **kwargs: None)
     seen = []
 
     def fake_descriptors(*args, selected_endpoint_id=None, **kwargs):

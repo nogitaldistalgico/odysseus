@@ -62,6 +62,7 @@ from routes.document_helpers import _owner_session_filter
 from core.database import SessionLocal, get_session_mode, set_session_mode
 from core.database import Session as DBSession, ChatMessage as DBChatMessage, Note
 from core.database import Document as DBDocument, ModelEndpoint
+from routes.endpoint_route_guard import guard_selected_route, selected_route_fields as _selected_route_fields
 from core.log_safety import redact_url
 from routes.research_routes import _resolve_research_endpoint
 from routes.model_routes import _visible_models
@@ -2331,6 +2332,10 @@ def setup_chat_routes(
         from src.chatgpt_subscription import validate_reasoning_effort
         reasoning_effort = validate_reasoning_effort(sess.model, reasoning_effort)
         owner = effective_user(request)
+        guard_selected_route(
+            sess, chat_request.selected_endpoint_id, owner,
+            aliases=_CLEAN_V3_ENDPOINT_ALIASES, session_factory=SessionLocal,
+        )
         _reconcile_selected_route_from_request(request, sess, session, {
             "selected_model": sess.model,
             "selected_endpoint_id": chat_request.selected_endpoint_id,
@@ -2898,6 +2903,12 @@ def setup_chat_routes(
                 current_rejected=workspace_rejected,
             )
             owner = effective_user(request)
+            # Before any tool approval is consumed: a rejected route must not
+            # spend the one-use grant.
+            guard_selected_route(
+                sess, selected_endpoint_id, owner,
+                aliases=_CLEAN_V3_ENDPOINT_ALIASES, session_factory=SessionLocal,
+            )
             # Fallback for iOS / API clients that don't send approved_plan
             # explicitly but are confirming a plan proposed in the previous
             # turn. Runs here, after coerce (a JSON body's message is resolved
@@ -3009,7 +3020,9 @@ def setup_chat_routes(
                 external_untrusted_context_seen = (
                     external_untrusted_context_seen or retired_tool_approval_taint
                 )
-            _reconcile_selected_route_from_request(request, sess, session, form_data, owner=owner)
+            _reconcile_selected_route_from_request(
+                request, sess, session, _selected_route_fields(form_data, body), owner=owner,
+            )
             if _clear_orphaned_session_endpoint(sess, owner=owner):
                 raise HTTPException(400, "Selected model endpoint was removed. Pick another model in Settings.")
             # Issue #587: picker shows a model from the endpoint cache but
