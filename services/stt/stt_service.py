@@ -10,6 +10,54 @@ from typing import Optional, Dict, Any
 
 logger = logging.getLogger(__name__)
 
+# Formats accepted by OpenAI-compatible /audio/transcriptions. The upstream
+# service picks the decoder from the file name, so the part must carry the
+# real extension (an iOS m4a sent as "audio.webm" is rejected).
+_STT_EXT_TO_MIME = {
+    "flac": "audio/flac",
+    "m4a": "audio/mp4",
+    "mp3": "audio/mpeg",
+    "mp4": "audio/mp4",
+    "mpeg": "audio/mpeg",
+    "mpga": "audio/mpeg",
+    "oga": "audio/ogg",
+    "ogg": "audio/ogg",
+    "wav": "audio/wav",
+    "webm": "audio/webm",
+}
+_STT_MIME_TO_EXT = {
+    "audio/flac": "flac",
+    "audio/x-flac": "flac",
+    "audio/mp4": "m4a",
+    "audio/m4a": "m4a",
+    "audio/x-m4a": "m4a",
+    "audio/aac": "m4a",
+    "video/mp4": "mp4",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/ogg": "ogg",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/wave": "wav",
+    "audio/webm": "webm",
+    "video/webm": "webm",
+}
+
+
+def stt_upload_part(filename: Optional[str] = None, content_type: Optional[str] = None) -> tuple[str, str]:
+    """Return (filename, mime) for the transcription upload.
+
+    The content type wins over the name, because browsers name every
+    recording "audio.webm" even when Safari records mp4. The client's own
+    file name is never forwarded, only a generic "audio.<ext>".
+    """
+    mime = (content_type or "").split(";", 1)[0].strip().lower()
+    ext = _STT_MIME_TO_EXT.get(mime)
+    if not ext:
+        suffix = Path(filename or "").suffix.lower().lstrip(".")
+        ext = suffix if suffix in _STT_EXT_TO_MIME else "webm"
+    return f"audio.{ext}", _STT_EXT_TO_MIME[ext]
+
 
 class STTService:
     """Multi-provider STT service.
@@ -116,7 +164,15 @@ class STTService:
 
     # ── API endpoint ──
 
-    def _transcribe_api(self, audio_bytes: bytes, endpoint_id: str, model: str, language: str = "") -> Optional[str]:
+    def _transcribe_api(
+        self,
+        audio_bytes: bytes,
+        endpoint_id: str,
+        model: str,
+        language: str = "",
+        filename: Optional[str] = None,
+        content_type: Optional[str] = None,
+    ) -> Optional[str]:
         from src.database import SessionLocal, ModelEndpoint
 
         db = SessionLocal()
@@ -135,7 +191,8 @@ class STTService:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        files = {"file": ("audio.webm", io.BytesIO(audio_bytes), "audio/webm")}
+        part_name, part_mime = stt_upload_part(filename, content_type)
+        files = {"file": (part_name, io.BytesIO(audio_bytes), part_mime)}
         data = {"model": model or "whisper-1"}
         if language:
             data["language"] = language
@@ -153,7 +210,12 @@ class STTService:
 
     # ── Public interface ──
 
-    def transcribe(self, audio_bytes: bytes) -> Optional[str]:
+    def transcribe(
+        self,
+        audio_bytes: bytes,
+        filename: Optional[str] = None,
+        content_type: Optional[str] = None,
+    ) -> Optional[str]:
         settings = self._load_settings()
         if settings.get("stt_enabled") is False:
             return None
@@ -168,7 +230,10 @@ class STTService:
             return self._transcribe_local(audio_bytes, language)
         elif provider.startswith("endpoint:"):
             endpoint_id = provider.split(":", 1)[1]
-            return self._transcribe_api(audio_bytes, endpoint_id, model, language)
+            return self._transcribe_api(
+                audio_bytes, endpoint_id, model, language,
+                filename=filename, content_type=content_type,
+            )
         else:
             logger.error(f"Unknown STT provider: {provider}")
             return None
