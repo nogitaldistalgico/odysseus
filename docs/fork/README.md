@@ -18,10 +18,35 @@ Code: `src/passthrough.py` (`is_passthrough_model` ist die einzige Entscheidungs
 
 Wer neue Kontext-Einspeisungen, Eskalationen oder Modell-Fallbacks einbaut, prüft sie gegen `is_passthrough_model`.
 
+## Chat-Endpunkte: 409 statt stillem Wechsel
+
+Eine Chat-Nachricht läuft nie still über einen anderen Modell-Endpunkt als den gewählten. `POST /api/chat` und `POST /api/chat_stream` antworten mit 409, bevor der Stream beginnt. Die Bindung des Chats bleibt dabei unverändert:
+
+```json
+{"detail": {"code": "endpoint_unknown", "message": "...", "endpoint_id": "<id>"}}
+```
+
+| `code` | Wann |
+|---|---|
+| `endpoint_unknown` | Die `selected_endpoint_id` gibt es nicht, oder sie gehört einem anderen Konto. Das gilt auch für Administratoren. |
+| `endpoint_disabled` | Der gewählte Endpunkt ist ausgeschaltet. |
+| `endpoint_ambiguous` | Der Chat hat keine Bindung und keine eigenen Zugangsdaten, die Anfrage nennt keine ID, und mehrere Endpunkte passen zur Adresse. `endpoint_id` ist dann `null`. |
+
+- Clients werten `detail.code` aus, nicht den Text. Die Nachricht gilt als nicht gesendet.
+- `chat_stream` liest `selected_model`, `selected_endpoint_id` und `selected_endpoint_url` aus dem Formular oder aus dem JSON-Body.
+- Scheitert die Prüfung selbst, etwa an der Datenbank, läuft die Nachricht weiter, und im Log steht „Endpoint route guard skipped“.
+- `POST /api/research/start` ist nicht betroffen. Eine unbekannte, fremde oder ausgeschaltete `endpoint_id` ergibt dort 404.
+
+Code: `routes/endpoint_route_guard.py`, Aufrufe in `routes/chat_routes.py`. Tests: `tests/test_endpoint_route_guard.py`.
+
 ## API-Tokens für Companion-Clients
 
 - Kalender, Notizen, E-Mail und Tasks akzeptieren Bearer-Tokens und arbeiten im Namen des Token-Besitzers (`require_user_api_aware` in `src/auth_helpers.py`).
 - Token-Scope `agent:privileged`: hebt für diesen Token die Agent-Tool-Grenze und die Sperre beim Fortsetzen nach Tool-Freigaben auf (`is_delegated_agent_credential`). Gesetzt wird er pro Token im Admin-Panel.
+
+## Spracheingabe: Audioformat
+
+`POST /api/stt/transcribe` reicht das Format der Aufnahme an den Transkriptions-Endpunkt weiter. Der Content-Type des Uploads bestimmt die Endung, ersatzweise die Endung des Dateinamens, sonst gilt WebM. Weitergegeben wird nur ein neutraler Name wie `audio.m4a`, nie der Dateiname des Clients. Code: `stt_upload_part` in `services/stt/stt_service.py`. Tests: `tests/test_stt_upload_format.py`.
 
 ## Chat-Widgets
 
