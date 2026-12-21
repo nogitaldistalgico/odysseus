@@ -203,6 +203,7 @@ _TIMEOUT_EXEMPT_PREFIXES = (
     "/api/image",           # diffusion proxies (inpaint/harmonize/upscale/etc.) — own 120s httpx timeout
     "/api/editor",          # editor agent/bridge: generative steps can take 30-110s (SAM + local diffusion)
     "/api/memory/audit",    # retains own 120s LLM inactivity timeout
+    "/api/fitness_coach/recalculate",  # one LLM call; local models can exceed 45s
     "/api/studio",          # generation requests can take minutes; library/media must not be killed either
     "/api/opencode",        # transparent proxy: SSE event streams + long LLM prompts
 )
