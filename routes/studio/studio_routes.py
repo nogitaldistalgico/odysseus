@@ -213,6 +213,8 @@ def _resolve_media_path(file_id: str, owner: Optional[str] = None) -> str:
         if m is not None:
             if owner is not None and m.owner and m.owner != owner:
                 raise HTTPException(404, "Base media file not found")
+            if m.media_type == "vector":
+                raise HTTPException(400, "An SVG cannot be used as a source; use the picture it belongs to.")
             candidate = os.path.join(STUDIO_MEDIA_DIR, m.filename)
             if os.path.isfile(candidate) and _path_inside(STUDIO_MEDIA_DIR, candidate):
                 return candidate
@@ -639,7 +641,9 @@ async def _estimate(req: CostEstimateRequest) -> Dict[str, Any]:
 
     if req.operation:
         from routes.studio import studio_google as google
-        size = str(req.resolution or ("2K" if req.operation in ("upscale", "vectorize") else "1K")).upper()
+        # Left open, a cutout or its layers take the size of the source, which
+        # is not known here: the largest counts.
+        size = str(req.resolution or {"inpaint": "2K", "upscale": "2K", "vectorize": "2K"}.get(req.operation, "4K")).upper()
         if size not in google.IMAGE_TOKENS:
             raise HTTPException(422, f"Unknown resolution '{req.resolution}'.")
         # The source always goes along, for an edit also its mask.
@@ -812,11 +816,9 @@ def get_studio_media(request: Request, filename: str):
         if not os.path.exists(path):
             raise HTTPException(404, "File not found on disk")
         if filename.lower().endswith(".svg"):
-            # An SVG can carry scripts, and this is the app's own origin.
-            return FileResponse(path, media_type="image/svg+xml", filename=filename, headers={
-                "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
-                "X-Content-Type-Options": "nosniff",
-            })
+            # An SVG can carry scripts, and this is the app's own origin: only
+            # a download, and core/middleware.py adds a CSP that runs nothing.
+            return FileResponse(path, media_type="image/svg+xml", filename=filename)
         return FileResponse(path)
     finally:
         db.close()
@@ -1044,7 +1046,14 @@ async def _delete_studio_media(request: Request, media_id: str):
     try:
         m = _lookup_owned_media(db, media_id, user)
         m.is_active = False
+        # Layers and stills are not listed anywhere else.
+        db.query(StudioMedia).filter(StudioMedia.parent_media_id == m.id).update({"is_active": False})
         cancel = None
+        if m.job_status == "pending" and m.generation_mode == "concat":
+            job = _local_photo_jobs.get(m.id)
+            if job:
+                job[0].cancel()
+            m.job_status, m.error, m.error_code = "failed", "Cancelled.", "cancelled"
         if m.job_status == "pending" and m.media_type == "video" and is_local_model_id(m.model):
             # Local servers render one job at a time, so a deleted job would
             # still hold up everything queued behind it: cancel it upstream.
@@ -1965,6 +1974,9 @@ async def finalize_video_job(media_id: str) -> bool:
                     return False
                 m.job_status = "failed"
                 m.error = "Interrupted: the server restarted while this film was being joined."
+                partial = os.path.join(STUDIO_MEDIA_DIR, f"{m.filename}.part.mp4")
+                if os.path.exists(partial):
+                    os.remove(partial)
                 m.error_code = "local_failed"
                 db.commit()
                 return True

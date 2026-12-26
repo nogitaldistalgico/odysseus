@@ -308,8 +308,9 @@ def parse_outputs(data: Any) -> List[Tuple[str, bytes]]:
     return images
 
 
-def computed_cost(data: Any) -> Optional[float]:
-    """USD from the token counts Google reports, None when it reports none."""
+def computed_cost(data: Any, vector: bool = False) -> Optional[float]:
+    """USD from the token counts Google reports, None when they are incomplete.
+    Only a *vector* can do without image tokens."""
     usage = data.get("usageMetadata") if isinstance(data, dict) else None
     if not isinstance(usage, dict) or not usage.get("candidatesTokenCount"):
         return None
@@ -317,6 +318,8 @@ def computed_cost(data: Any) -> Optional[float]:
     if not details:
         return None
     image = sum(d.get("tokenCount") or 0 for d in details if d.get("modality") == "IMAGE")
+    if not image and not vector:
+        return None
     text = max(0, usage["candidatesTokenCount"] - image) + (usage.get("thoughtsTokenCount") or 0)
     return round((usage.get("promptTokenCount") or 0) * INPUT_USD + text * TEXT_USD + image * IMAGE_USD, 6)
 
@@ -340,7 +343,11 @@ def stack_layers(outputs: List[Tuple[str, bytes]]) -> Result:
     images = [data for mime, data in outputs if mime != "image/svg+xml"]
     canvas = None
     for data in images:
-        layer = _open(data, "layer", _UPSCALE_MAX_PIXELS)[0].convert("RGBA")
+        try:
+            layer = _open(data, "layer", _UPSCALE_MAX_PIXELS)[0].convert("RGBA")
+        except StudioError as e:
+            # Google's answer, not the client's request: it was billed.
+            raise StudioError(502, f"Google returned an unusable layer. {e.detail}", "provider_error")
         if canvas is None:
             canvas = layer
         else:

@@ -102,6 +102,10 @@ def require_admin(request: Request):
         raise HTTPException(403, "Admin only")
 
 
+# Fork: an SVG from the Studio is a document of this origin and may carry scripts.
+STUDIO_SVG_CSP = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'"
+
+
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     """Add standard security headers to all responses."""
 
@@ -134,6 +138,9 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         if path == WIDGET_FRAME_PATH:
             response.headers["X-Frame-Options"] = "SAMEORIGIN"
             response.headers["Content-Security-Policy"] = WIDGET_FRAME_CSP
+        elif path.startswith("/api/studio/media/") and path.lower().endswith(".svg"):
+            response.headers["X-Frame-Options"] = "DENY"
+            response.headers["Content-Security-Policy"] = STUDIO_SVG_CSP
         elif is_report:
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; "

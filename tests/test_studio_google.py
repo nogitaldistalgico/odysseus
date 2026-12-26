@@ -202,6 +202,9 @@ def test_cost_follows_the_reported_tokens():
     }
     assert g.computed_cost({"usageMetadata": usage}) == pytest.approx(2240 * 1.5e-6 + 520 * 7.5e-6 + 1680 * 30e-6)
     assert g.computed_cost({}) is None
+    usage["candidatesTokensDetails"] = [{"modality": "TEXT", "tokenCount": 1700}]
+    assert g.computed_cost({"usageMetadata": usage}) is None  # the picture is missing
+    assert g.computed_cost({"usageMetadata": usage}, vector=True) == pytest.approx(2240 * 1.5e-6 + 2200 * 7.5e-6)
 
 
 def test_nothing_outside_the_mask_changes():

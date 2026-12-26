@@ -30,14 +30,9 @@ MAX_CLIPS = 30
 MAX_FILM_SECONDS = 1800
 MAX_FRAMES = 24
 
-# Uploads are untrusted: a playlist named .mp3 would make ffmpeg open whatever
-# files or addresses it lists. Only real containers, only from disk.
-_INPUT_GUARD = [
-    "-protocol_whitelist", "file",
-    "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mp3,wav,ogg,aac,flac",
-]
 # One film at a time; ffmpeg takes every core it can get.
 _render_slot = asyncio.Semaphore(1)
+_still_slot = asyncio.Semaphore(2)  # must not wait behind a long film
 
 
 class ConcatRequest(PaidRequest):
@@ -86,7 +81,7 @@ def concat_command(clips: List[Dict[str, Any]], output: str, *, audio: Optional[
 
     command = ["ffmpeg", "-nostdin", "-y"]
     for path in [c["path"] for c in clips] + ([audio] if audio else []):
-        command += [*_INPUT_GUARD, "-i", path]
+        command += [*ff.INPUT_GUARD, "-i", path]
 
     graph, joined = [], ""
     for i, clip in enumerate(clips):
@@ -97,11 +92,12 @@ def concat_command(clips: List[Dict[str, Any]], output: str, *, audio: Optional[
         joined += f"[v{i}]"
         if with_sound:
             # Exactly as long as its picture, or every later clip would drift.
-            length = f"atrim=duration={clip['duration']:.3f},asetpts=PTS-STARTPTS"
+            seconds = f"{clip['duration']:.3f}"
+            length = f"atrim=duration={seconds},asetpts=PTS-STARTPTS"
             sound = "aformat=sample_rates=48000:channel_layouts=stereo"
             graph.append(
-                f"[{i}:a:0]{sound},apad,{length}[a{i}]" if clip.get("has_audio")
-                else f"anullsrc=r=48000:cl=stereo,{length}[a{i}]"
+                f"[{i}:a:0]{sound},apad=whole_dur={seconds},{length}[a{i}]" if clip.get("has_audio")
+                else f"anullsrc=r=48000:cl=stereo:d={seconds},{length}[a{i}]"
             )
             joined += f"[a{i}]"
     graph.append(f"{joined}concat=n={len(clips)}:v=1:a={int(with_sound)}[outv]" + ("[clips]" if with_sound else ""))
@@ -114,10 +110,10 @@ def concat_command(clips: List[Dict[str, Any]], output: str, *, audio: Optional[
         fade = f",afade=t=out:st={max(0.0, total - fade_out):.3f}:d={fade_out:g}" if fade_out else ""
         graph.append(
             f"[{len(clips)}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,volume={audio_volume:g},"
-            f"apad,atrim=duration={total:.3f}{fade}[music]"
+            f"apad=whole_dur={total:.3f},atrim=duration={total:.3f}{fade}[music]"
         )
         if with_sound:
-            graph.append("[clipsound][music]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[mix]")
+            graph.append("[clipsound][music]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=false[mix]")
         sound_out = "[mix]" if with_sound else "[music]"
 
     command += ["-filter_complex", ";".join(graph), "-map", "[outv]"]
@@ -149,11 +145,12 @@ async def _concat(user, req: ConcatRequest) -> Dict[str, Any]:
             info = await ff.get_video_info(path)
             if not (info.get("duration") and info.get("width") and info.get("height")):
                 raise StudioError(422, f"Video {m.id} cannot be read", "invalid_request")
-            clips.append({**info, "path": path})
+            # Sound may run on after the last picture.
+            clips.append({**info, "path": path, "duration": info.get("video_duration") or info["duration"]})
         total = sum(c["duration"] for c in clips)
         if total > MAX_FILM_SECONDS:
             raise StudioError(422, f"The film would be longer than {MAX_FILM_SECONDS // 60} minutes.", "invalid_request")
-        if audio and not (await ff.get_video_info(audio, tuple(_INPUT_GUARD))).get("has_audio"):
+        if audio and not (await ff.get_video_info(audio)).get("has_audio"):
             raise StudioError(422, "audio_id has no sound", "invalid_request")
 
         media_id = f"stv_{uuid.uuid4().hex[:12]}"
@@ -177,20 +174,32 @@ async def _render(media_id: str, clips: List[dict], audio: Optional[str], req: C
     path = os.path.join(studio.STUDIO_MEDIA_DIR, f"{media_id}.mp4")
     # Rendered next to it, so a half-written film is never served.
     partial = f"{path}.part.mp4"
-    error, info = None, {}
     try:
-        async with _render_slot:
-            code, log = await ff._run_ffmpeg(concat_command(
-                clips, partial, audio=audio, audio_volume=req.audio_volume,
-                clip_volume=req.clip_volume, fade_out=req.audio_fade_out,
-            ))
-        if code != 0:
-            logger.warning("Joining %s failed: %s", media_id, log[-2000:])
-            raise RuntimeError("FFmpeg could not join these clips.")
-        os.replace(partial, path)
-        info = await ff.get_video_info(path)
-    except Exception as e:
-        error = str(e) or type(e).__name__
+        error, info = None, {}
+        try:
+            async with _render_slot:
+                code, log = await ff._run_ffmpeg(concat_command(
+                    clips, partial, audio=audio, audio_volume=req.audio_volume,
+                    clip_volume=req.clip_volume, fade_out=req.audio_fade_out,
+                ), timeout=max(600.0, 20 * sum(c["duration"] for c in clips)))
+            if code != 0:
+                logger.warning("Joining %s failed: %s", media_id, log[-2000:])
+                raise RuntimeError("FFmpeg could not join these clips.")
+            os.replace(partial, path)
+            info = await ff.get_video_info(path)
+        except TimeoutError:
+            error = "Joining these clips took too long."
+        except Exception as e:
+            error = str(e) or type(e).__name__
+        await _save_film(media_id, path, error, info)
+    finally:
+        # Also when a deleted film cancels its task.
+        studio._local_photo_jobs.pop(media_id, None)
+        if os.path.exists(partial):
+            os.remove(partial)
+
+
+async def _save_film(media_id: str, path: str, error: Optional[str], info: dict) -> None:
     db = studio.SessionLocal()
     try:
         m = db.get(StudioMedia, media_id)
@@ -208,9 +217,20 @@ async def _render(media_id: str, clips: List[dict], audio: Optional[str], req: C
         logger.exception("Saving film %s failed", media_id)
     finally:
         db.close()
-        studio._local_photo_jobs.pop(media_id, None)
-        if os.path.exists(partial):
-            os.remove(partial)
+
+
+async def _still(path: str, at: float) -> bytes:
+    # The last picture can lie earlier than the length says, with few frames
+    # per second or sound that runs on.
+    for earlier in (0.0, 0.25, 1.0, 3.0):
+        try:
+            data = await ff.extract_frame_at(path, max(0.0, at - earlier))
+        except RuntimeError as e:
+            logger.debug("No still at %s: %s", at, e)
+            continue
+        if data:
+            return data
+    raise HTTPException(500, f"No picture at {at:g} s")
 
 
 def frame_times(duration: float, times: Optional[List[float]], count: int) -> List[float]:
@@ -243,10 +263,8 @@ async def frames(request: Request, req: FramesRequest) -> Dict[str, Any]:
             frame = db.get(StudioMedia, frame_id)
             target = os.path.join(studio.STUDIO_MEDIA_DIR, f"{frame_id}.png")
             if frame is None or not os.path.isfile(target):
-                async with _render_slot:
-                    data = await ff.extract_frame_at(path, at)
-                if not data:
-                    raise HTTPException(500, f"No picture at {at:g} s")
+                async with _still_slot:
+                    data = await _still(path, at)
                 with open(target, "wb") as f:
                     f.write(data)
             if frame is None:

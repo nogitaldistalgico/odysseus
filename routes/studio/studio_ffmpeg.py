@@ -12,11 +12,20 @@ import tempfile
 
 logger = logging.getLogger(__name__)
 
+# Media can be uploads: a playlist named .mp4 would make ffmpeg open whatever
+# files or addresses it lists. Only real containers, only from disk. Goes in
+# front of every -i.
+INPUT_GUARD = (
+    "-protocol_whitelist", "file",
+    "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mp3,wav,ogg,aac,flac",
+)
+
+
 def is_ffmpeg_available() -> bool:
     """Check whether ffmpeg and ffprobe are available on PATH."""
     return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 
-async def get_video_info(video_path: str, input_options: tuple = ()) -> dict:
+async def get_video_info(video_path: str) -> dict:
     """Read video metadata using ffprobe."""
     if not is_ffmpeg_available():
         logger.warning("ffprobe is not available")
@@ -24,7 +33,7 @@ async def get_video_info(video_path: str, input_options: tuple = ()) -> dict:
 
     cmd = [
         "ffprobe", "-v", "quiet", "-print_format", "json",
-        "-show_format", "-show_streams", *input_options, video_path
+        "-show_format", "-show_streams", *INPUT_GUARD, video_path
     ]
     
     try:
@@ -58,6 +67,18 @@ async def get_video_info(video_path: str, input_options: tuple = ()) -> dict:
                 info["width"] = int(video_stream["width"])
             if "height" in video_stream:
                 info["height"] = int(video_stream["height"])
+            # A phone stores portrait video lying down with a rotation; players
+            # and ffmpeg turn it, so the turned size is the real one.
+            turns = [d.get("rotation") for d in video_stream.get("side_data_list") or []]
+            turns.append((video_stream.get("tags") or {}).get("rotate"))
+            try:
+                turned = any(t is not None and round(float(t)) % 180 == 90 for t in turns)
+            except ValueError:
+                turned = False
+            if turned and "width" in info and "height" in info:
+                info["width"], info["height"] = info["height"], info["width"]
+            if "duration" in video_stream:
+                info["video_duration"] = float(video_stream["duration"])
             if "codec_name" in video_stream:
                 info["codec"] = video_stream["codec_name"]
             
@@ -79,7 +100,7 @@ async def extract_frame_at(video_path: str, seconds: float) -> bytes:
         raise RuntimeError("ffmpeg is not available")
         
     cmd = [
-        "ffmpeg", "-ss", str(seconds), "-i", video_path,
+        "ffmpeg", "-nostdin", "-ss", str(seconds), *INPUT_GUARD, "-i", video_path,
         "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"
     ]
     
@@ -116,7 +137,9 @@ async def _streams_are_concat_compatible(path_1: str, path_2: str) -> bool:
     and only take the copy path when the parameters actually line up.
     """
     a, b = await asyncio.gather(get_video_info(path_1), get_video_info(path_2))
-    if not a or not b:
+    # Without a codec the file was refused or is no video: the list used for
+    # stream copy has no input guard, so it only gets files that were read.
+    if not a.get("codec") or not b.get("codec"):
         return False
     if a.get("codec") != b.get("codec"):
         return False
@@ -130,13 +153,19 @@ async def _streams_are_concat_compatible(path_1: str, path_2: str) -> bool:
     return True
 
 
-async def _run_ffmpeg(cmd: list) -> tuple:
+async def _run_ffmpeg(cmd: list, timeout: float = None) -> tuple:
     process = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE
     )
-    _, stderr = await process.communicate()
+    try:
+        _, stderr = await asyncio.wait_for(process.communicate(), timeout)
+    finally:
+        # Timed out or cancelled: nobody is waiting for the result any more.
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
     return process.returncode, stderr.decode("utf-8", "replace")
 
 
@@ -205,7 +234,7 @@ async def concatenate_videos(path_1: str, path_2: str, output_path: str) -> str:
         maps = ["-map", "[outv]"]
 
     rc, err = await _run_ffmpeg([
-        "ffmpeg", "-y", "-i", path_1, "-i", path_2,
+        "ffmpeg", "-y", *INPUT_GUARD, "-i", path_1, *INPUT_GUARD, "-i", path_2,
         "-filter_complex", filter_complex, *maps,
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",

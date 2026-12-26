@@ -161,9 +161,42 @@ async def test_an_svg_is_a_download_that_cannot_run_scripts(studio):
     assert main["filename"].endswith(".png") and vector["role"] == "vector"
     response = sr.get_studio_media(_request(), vector["url"].rsplit("/", 1)[1])
     assert response.headers["content-disposition"].startswith("attachment")
-    assert response.headers["content-security-policy"].startswith("sandbox;")
+    # An SVG is no picture an image model could work from.
+    with pytest.raises(HTTPException) as exc:
+        sr._resolve_media_path(vector["media_id"], "alice")
+    assert exc.value.status_code == 400
     with pytest.raises(HTTPException):
         sr.get_studio_media(_request("bob"), vector["url"].rsplit("/", 1)[1])
+
+
+def test_the_browser_gets_a_policy_that_runs_nothing():
+    from fastapi import FastAPI, Response
+    from fastapi.testclient import TestClient
+    from core.middleware import SecurityHeadersMiddleware
+
+    app = FastAPI()
+    app.add_middleware(SecurityHeadersMiddleware)
+    app.get("/api/studio/media/{name}")(lambda name: Response("x"))
+    client = TestClient(app)
+    svg, png = (client.get(f"/api/studio/media/{n}").headers["content-security-policy"] for n in ("a.SVG", "a.png"))
+    assert svg.startswith("sandbox;") and "script-src" not in svg and "script-src" in png
+
+
+async def test_deleting_the_main_image_deletes_its_layers(studio):
+    studio.answer = _answer(_png(color=RED), _png())
+    await _op(operation="layers", mask_id=None, prompt="")
+    main = (await _finish())["media"]
+    await sr.delete_studio_media(_request(), main["id"])
+    db = studio.session()
+    assert {m.is_active for m in db.query(StudioMedia).filter(StudioMedia.parent_media_id == main["id"])} == {False}
+    db.close()
+
+
+async def test_an_unusable_layer_still_counts_as_paid(studio):
+    studio.answer = _answer(_png(color=RED), b"broken")
+    await _op(operation="layers", mask_id=None, prompt="")
+    assert (await _finish())["error_code"] == "provider_error"
+    assert ops.image_ops_status(_request())["spent_this_month_usd"] > 0
 
 
 async def test_a_missing_svg_is_reported(studio):
@@ -282,6 +315,9 @@ async def test_the_price_is_known_beforehand():
     edit = await sr._estimate(sr.CostEstimateRequest(model="-", operation="inpaint", resolution="1K"))
     large = await sr._estimate(sr.CostEstimateRequest(model="-", operation="upscale", resolution="8k"))
     assert edit["usd"] == pytest.approx(0.0445, abs=1e-4) and large["usd"] == pytest.approx(0.3419, abs=1e-4)
+    # Nobody said how large, so it may be as large as the source.
+    layers = [await sr._estimate(sr.CostEstimateRequest(model="-", operation="layers", resolution=r)) for r in (None, "4K")]
+    assert layers[0]["usd"] == layers[1]["usd"]
     with pytest.raises(HTTPException):
         await sr._estimate(sr.CostEstimateRequest(model="-", operation="upscale", resolution="16K"))
 

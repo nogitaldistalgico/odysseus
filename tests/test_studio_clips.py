@@ -58,13 +58,13 @@ def studio(monkeypatch, tmp_path):
 
 @pytest.fixture
 def fake_ffmpeg(monkeypatch, studio):
-    state = SimpleNamespace(commands=[], probes=[], code=0, gate=None)
+    state = SimpleNamespace(commands=[], code=0, gate=None)
 
-    async def info(path, input_options=()):
-        state.probes.append((path, input_options))
+    async def info(path):
         return {"duration": 4.0, "width": 1280, "height": 720, "fps": 24.0, "has_audio": True}
 
-    async def run(command):
+    async def run(command, timeout=None):
+        assert timeout >= 600
         state.commands.append(command)
         if state.gate is not None:
             await state.gate.wait()
@@ -120,11 +120,84 @@ async def test_a_failed_film_leaves_no_file_and_no_log(studio, fake_ffmpeg):
     assert not list(studio.media.glob(f"{film['id']}*"))
 
 
-async def test_music_is_probed_under_the_same_guard(studio, fake_ffmpeg):
-    await _concat(audio_id="stv_b", clip_ids=["stv_a"])
-    path, options = fake_ffmpeg.probes[1]
-    assert path.endswith("stv_b.mp4") and "-format_whitelist" in options
-    await _finish()
+class _Process:
+    """Stands in for an ffmpeg or ffprobe run."""
+
+    def __init__(self, out=b"", hang=False):
+        self.out, self.hang, self.returncode, self.killed = out, hang, None, False
+
+    async def communicate(self):
+        if self.hang:
+            await asyncio.sleep(3600)
+        self.returncode = 0
+        return self.out, b""
+
+    def kill(self):
+        self.killed, self.returncode = True, -9
+
+    async def wait(self):
+        return self.returncode
+
+
+def _spawn(monkeypatch, process):
+    calls = []
+
+    async def create(*command, **kwargs):
+        calls.append(command)
+        return process
+
+    monkeypatch.setattr(ff, "is_ffmpeg_available", lambda: True)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    return calls
+
+
+async def test_every_way_into_ffmpeg_is_guarded(monkeypatch):
+    calls = _spawn(monkeypatch, _Process(b"{}"))
+    await ff.get_video_info("upload.mp4")
+    await ff.extract_frame_at("upload.mp4", 1)
+    await ff.concatenate_videos("a.mp4", "b.mp4", "o.mp4")
+    for command in calls:
+        inputs = command.count("-i") if command[0] == "ffmpeg" else 1
+        assert command.count("-format_whitelist") == command.count("-protocol_whitelist") == inputs
+
+
+@pytest.mark.parametrize(("extra", "size"), [
+    ({}, (1920, 1080)), ({"side_data_list": [{"rotation": -90}]}, (1080, 1920)),
+    ({"tags": {"rotate": "270"}}, (1080, 1920)), ({"side_data_list": [{"rotation": 180}]}, (1920, 1080)),
+])
+async def test_portrait_video_from_a_phone_is_portrait(monkeypatch, extra, size):
+    stream = {"codec_type": "video", "width": 1920, "height": 1080, "duration": "3.5", **extra}
+    _spawn(monkeypatch, _Process(json.dumps({"streams": [stream], "format": {"duration": "4"}}).encode()))
+    info = await ff.get_video_info("x.mp4")
+    assert (info["width"], info["height"]) == size and info["video_duration"] == 3.5
+
+
+async def test_a_hanging_ffmpeg_is_killed(monkeypatch):
+    process = _Process(hang=True)
+    _spawn(monkeypatch, process)
+    with pytest.raises(TimeoutError):
+        await ff._run_ffmpeg(["ffmpeg"], timeout=0.05)
+    assert process.killed
+
+
+async def test_deleting_a_film_stops_it(studio, fake_ffmpeg):
+    fake_ffmpeg.gate = asyncio.Event()
+    film = _body(await _concat())
+    await asyncio.sleep(0.02)
+    job = sr._local_photo_jobs[film["id"]][0]
+    await sr.delete_studio_media(_request(), film["id"])
+    await asyncio.gather(job, return_exceptions=True)
+    gone = await sr.check_video_job(_request(), film["id"])
+    assert job.cancelled() and (gone["job_status"], gone["error_code"]) == ("failed", "cancelled")
+    assert film["id"] not in sr._local_photo_jobs
+
+
+async def test_a_still_past_the_last_picture_takes_the_one_before(studio, fake_ffmpeg, monkeypatch):
+    async def frame(path, at):
+        return b"png" if at < 3.5 else b""
+
+    monkeypatch.setattr(ff, "extract_frame_at", frame)
+    assert (await clips.frames(_request(), clips.FramesRequest(source_id="stv_a", times=[3.9])))["frames"]
 
 
 @pytest.mark.parametrize("ids", [["stv_bob"], ["stv_a", "nope"], ["st_pic"], ["stv_wait"]])
@@ -147,7 +220,7 @@ def _graph(command):
 
 def test_clips_without_sound_get_silence_so_later_ones_stay_in_sync():
     graph = _graph(clips.concat_command([CLIP, {**CLIP, "has_audio": False, "duration": 2.5}], "o.mp4"))
-    assert "anullsrc=r=48000:cl=stereo,atrim=duration=2.500" in graph and "concat=n=2:v=1:a=1" in graph
+    assert "anullsrc=r=48000:cl=stereo:d=2.500,atrim=duration=2.500" in graph and "concat=n=2:v=1:a=1" in graph
     assert "scale=1280:720" in graph
 
 
@@ -227,4 +300,4 @@ async def test_a_playlist_posing_as_music_is_refused(studio):
         [{**CLIP, "path": str(studio.media / "stv_a.mp4"), "duration": 1.0, "has_audio": False}],
         str(studio.media / "out.mp4"), audio=str(trap))
     assert (await ff._run_ffmpeg(command))[0] != 0
-    assert not await ff.get_video_info(str(trap), tuple(clips._INPUT_GUARD))
+    assert not await ff.get_video_info(str(trap))

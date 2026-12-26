@@ -198,10 +198,17 @@ async def _generate(
     for role, content in extra:
         part_id = f"st_{uuid.uuid4().hex[:12]}"
         filename = part_id + (".svg" if role == "vector" else studio._image_extension(content, None, None))
-        with open(os.path.join(studio.STUDIO_MEDIA_DIR, filename), "wb") as f:
-            f.write(content)
         parts.append((part_id, filename, role))
-    return image, None, None, google.computed_cost(data)
+        try:
+            with open(os.path.join(studio.STUDIO_MEDIA_DIR, filename), "wb") as f:
+                f.write(content)
+        except OSError:
+            for _, name, _ in parts:
+                path = os.path.join(studio.STUDIO_MEDIA_DIR, name)
+                if os.path.exists(path):
+                    os.remove(path)
+            raise
+    return image, None, None, google.computed_cost(data, req.operation == "vectorize")
 
 
 def _add_parts(db, main: StudioMedia, parts: List[tuple]) -> None:
