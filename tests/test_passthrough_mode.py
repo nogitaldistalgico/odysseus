@@ -824,7 +824,7 @@ def test_failed_foreground_turn_is_not_retried_on_a_passthrough_model(
 
     monkeypatch.setattr(llm_core, "stream_llm", failing_stream)
     monkeypatch.setattr(llm_core.LLMConfig, "RETRY_DELAY", 0)
-    monkeypatch.setattr("src.model_context._query_context_length", lambda *args, **kwargs: 8192)
+    monkeypatch.setattr("src.model_context._query_context_length", lambda *args, **kwargs: (8192, True))
 
     async def drain():
         async for _ in llm_core.stream_llm_with_fallback(
@@ -834,6 +834,87 @@ def test_failed_foreground_turn_is_not_retried_on_a_passthrough_model(
 
     asyncio.run(drain())
     assert sent == [model] * requests
+
+
+def test_context_overflow_is_not_resent_to_a_passthrough_model(monkeypatch, hugo_patterns):
+    sent = []
+
+    async def overflow(url, model, messages, **kwargs):
+        sent.append(model)
+        yield (
+            'event: error\ndata: {"status": 400, "text": "maximum context length is 4096 tokens. '
+            'However, you requested 9000 tokens"}\n\n'
+        )
+
+    monkeypatch.setattr(llm_core, "stream_llm", overflow)
+    monkeypatch.setattr("src.model_context._query_context_length", lambda *args, **kwargs: (8192, True))
+
+    async def drain():
+        async for _ in llm_core.stream_llm_with_fallback(
+            [(HUGO_URL, HUGO, {})], [{"role": "user", "content": "x " * 4000}],
+        ):
+            pass
+
+    asyncio.run(drain())
+    assert sent == [HUGO]
+
+
+@pytest.mark.parametrize(("model", "requests"), [(HUGO, 1), (OTHER, llm_core.LLMConfig.MAX_RETRIES)])
+def test_nonstream_call_is_not_retried_on_a_passthrough_model(monkeypatch, hugo_patterns, model, requests):
+    posts = []
+
+    async def failing_post(client, url, headers, **kwargs):
+        posts.append(url)
+        return SimpleNamespace(is_success=False, status_code=503, text="busy")
+
+    monkeypatch.setattr(llm_core, "httpx_post_kimi_aware_async", failing_post)
+    monkeypatch.setattr(llm_core, "_get_http_client", lambda: None)
+    monkeypatch.setattr(llm_core, "_is_host_dead", lambda url: False)
+    monkeypatch.setattr(llm_core, "note_model_activity", lambda *args, **kwargs: None)
+    monkeypatch.setattr(llm_core, "get_context_length", lambda *args, **kwargs: 8192)
+    monkeypatch.setattr(llm_core.LLMConfig, "RETRY_DELAY", 0)
+
+    with pytest.raises(Exception):
+        asyncio.run(llm_core.llm_call_async(HUGO_URL, model, [{"role": "user", "content": "Licht aus, Probe 1"}]))
+    assert len(posts) == requests
+
+
+@pytest.mark.parametrize(("model", "requests"), [(HUGO, 2), (OTHER, 1)])
+def test_same_words_reach_a_passthrough_model_every_time(monkeypatch, hugo_patterns, model, requests):
+    # "Licht aus" twice is two actions, not one answer from the cache.
+    posts = []
+
+    async def post(client, url, headers, **kwargs):
+        posts.append(url)
+        return _FakeResponse()
+
+    monkeypatch.setattr(llm_core, "httpx_post_kimi_aware_async", post)
+    monkeypatch.setattr(llm_core, "_get_http_client", lambda: None)
+    monkeypatch.setattr(llm_core, "_is_host_dead", lambda url: False)
+    monkeypatch.setattr(llm_core, "note_model_activity", lambda *args, **kwargs: None)
+    monkeypatch.setattr(llm_core, "get_context_length", lambda *args, **kwargs: 8192)
+
+    for _ in range(2):
+        asyncio.run(llm_core.llm_call_async(HUGO_URL, model, [{"role": "user", "content": "Licht aus, Probe 2"}]))
+    assert len(posts) == requests
+
+
+def test_passthrough_model_is_never_a_foreground_fallback(monkeypatch, hugo_patterns):
+    monkeypatch.setattr(foreground_model_routing, "_load_policy_preferences", lambda owner=None: {
+        foreground_model_routing.FOREGROUND_FALLBACK_ENABLED_KEY: True,
+        foreground_model_routing.FOREGROUND_FALLBACK_LIST_KEY: [
+            {"endpoint_id": "e1", "model": HUGO}, {"endpoint_id": "e2", "model": OTHER},
+        ],
+    })
+    seen = []
+
+    def resolve(entries, **kwargs):
+        seen.extend(entry["model"] for entry in entries)
+        return []
+
+    monkeypatch.setattr(foreground_model_routing, "resolve_fallback_entries_with_descriptors", resolve)
+    foreground_model_routing.resolve_foreground_model_policy("alice")
+    assert seen == [OTHER]
 
 
 class _FakeResponse:

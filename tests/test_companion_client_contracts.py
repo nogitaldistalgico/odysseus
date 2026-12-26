@@ -28,9 +28,12 @@ def as_token(monkeypatch):
     def resolve(request):
         request.state.api_token = True
         request.state.api_token_owner = "alice"
+        request.state.api_token_scopes = as_token_scopes
         return True
 
+    as_token_scopes = ["chat"]
     monkeypatch.setattr(auth_helpers, "_is_api_token_request", resolve)
+    return as_token_scopes
 
 
 async def test_token_toggles_by_position_without_a_concurrency_token(notes, as_token):
@@ -60,6 +63,64 @@ async def test_browser_still_needs_a_concurrency_token(notes):
     assert (await notes.call("POST", "/api/notes/n1/items/0/toggle")).status_code == 409
     assert (await notes.call("PUT", "/api/notes/n1", json={"content": "x"})).status_code == 409
     assert notes.content("n1") == "- [ ] a"
+
+
+async def test_a_token_write_never_loses_what_it_replaces(notes, as_token):
+    # Saves by one person inside a few minutes share a version. A write that
+    # does not say what it replaces keeps its predecessor regardless.
+    notes.seed("n1", "v1")
+    for text in ("v2", "v3", "v4"):
+        assert (await notes.call("PUT", "/api/notes/n1", json={"content": text})).status_code == 200
+    versions = (await notes.call("GET", "/api/notes/n1/versions")).json()["versions"]
+    kept = [(await notes.call("GET", f"/api/notes/n1/versions/{v['id']}")).json() for v in versions]
+    assert all(any(text in str(k) for k in kept) for text in ("v1", "v2", "v3"))
+
+
+async def test_a_token_without_the_chat_scope_reaches_no_notes(notes, as_token):
+    notes.seed("n1", "secret")
+    as_token[:] = ["email:read"]
+    assert (await notes.call("GET", "/api/notes")).status_code == 403
+    assert (await notes.call("GET", "/api/notes/n1")).status_code == 403
+
+
+async def test_a_token_cannot_manage_note_sharing(notes, as_token):
+    notes.seed("n1", "x")
+    assert (await notes.call("GET", "/api/notes/n1/shares")).status_code == 403
+    assert (await notes.call("DELETE", "/api/notes/n1/share/bob")).status_code == 403
+
+
+@pytest.mark.parametrize("helper", [
+    auth_helpers.require_user_api_aware,
+    lambda request: auth_helpers.require_privilege_api_aware(request, "can_use_research"),
+])
+def test_api_aware_routes_require_the_chat_scope(helper):
+    with pytest.raises(HTTPException) as exc:
+        helper(_token("email:read"))
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.parametrize(("scopes", "allowed"), [(("chat",), False), (("chat", "agent:privileged"), True)])
+async def test_shell_tasks_need_the_interactive_client(monkeypatch, scopes, allowed):
+    import routes.task.task_routes as task_routes
+
+    monkeypatch.setattr(task_routes, "owner_has_admin_task_privileges", lambda user: True)
+
+    class Reached(Exception):
+        pass
+
+    def no_db():
+        raise Reached
+
+    monkeypatch.setattr(task_routes, "SessionLocal", no_db)
+    router = task_routes.setup_task_routes(task_scheduler=SimpleNamespace())
+    create = next(r.endpoint for r in router.routes if r.path == "/api/tasks" and "POST" in r.methods)
+    request = _token(*scopes)
+    request.headers = {}
+    body = task_routes.TaskCreate(name="x", task_type="action", action="run_script", prompt="id", schedule="daily", scheduled_time="08:00")
+    with pytest.raises(Reached if allowed else HTTPException) as exc:
+        await create(request, body)
+    if not allowed:
+        assert exc.value.status_code == 403
 
 
 def _token(*scopes):

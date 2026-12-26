@@ -46,6 +46,7 @@ from src.context_compactor import (
 from src.chat_helpers import coerce_message_and_session
 from src.endpoint_resolver import normalize_base as _normalize_base, build_chat_url
 from src.foreground_model_routing import (
+    ForegroundModelPolicy,
     build_foreground_model_candidates,
     build_foreground_route_descriptors,
     resolve_foreground_model_policy,
@@ -281,6 +282,8 @@ def _native_http_response(request, fields, session_manager):
         raise HTTPException(409, 'Unsupported native request shape')
     identity = _verify_session_owner(request, session_id)
     sess = session_manager.get_session(session_id)
+    if is_passthrough_model(getattr(sess, "model", "")):
+        raise HTTPException(409, "Native execution is unavailable for this model")
     _enforce_chat_privileges(request, sess)
     privs = _request_privileges(request, owner)
     if not privs.get('can_use_agent', True):
@@ -1814,7 +1817,11 @@ def _chat_candidate_request_factory(
         )
         if not context_length:
             context_length = fallback_context_length
-        request_messages = trim_for_context(candidate_messages, context_length)
+        # Passthrough models shorten their own history (src/passthrough.py).
+        request_messages = (
+            list(candidate_messages) if is_passthrough_model(candidate_model)
+            else trim_for_context(candidate_messages, context_length)
+        )
         state["requests"][index] = request_messages
         state["context_lengths"][index] = context_length
         state["compactions"][index] = compaction_state
@@ -2766,6 +2773,9 @@ def setup_chat_routes(
             owner=owner,
             allowed_models=_allowed_models_for_request(request),
         )
+        # A passthrough chat never moves to another model (src/passthrough.py).
+        if is_passthrough_model(sess.model):
+            foreground_policy = ForegroundModelPolicy()
 
         # Build shared context (preset, preprocess, preface, compact)
         ctx = await build_chat_context(
@@ -3706,6 +3716,9 @@ def setup_chat_routes(
             owner=owner,
             allowed_models=_allowed_models_for_request(request),
         )
+        # A passthrough chat never moves to another model (src/passthrough.py).
+        if is_passthrough_model(sess.model):
+            foreground_policy = ForegroundModelPolicy()
 
         # Hydrate subchat history and inject context
         if is_subchat:

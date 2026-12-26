@@ -1431,7 +1431,8 @@ async def build_chat_context(
         )
     _before_trim_messages = len(messages)
     _before_trim_tokens = estimate_tokens(messages)
-    if not defer_context_shaping:
+    # Passthrough models shorten their own history (src/passthrough.py).
+    if not defer_context_shaping and not passthrough:
         messages = trim_for_context(messages, context_length)
     _after_trim_messages = len(messages)
     _after_trim_tokens = estimate_tokens(messages)

@@ -452,7 +452,12 @@ def setup_task_routes(task_scheduler) -> APIRouter:
     def _is_admin(user: str | None) -> bool:
         return owner_has_admin_task_privileges(user)
 
-    def _require_admin_for_task_action(user: str | None, task_type: str | None, action: str | None) -> None:
+    def _require_admin_for_task_action(request: Request, user: str | None, task_type: str | None, action: str | None) -> None:
+        # Fork: tokens reach these routes as their owner, who may be an admin.
+        # Shell and SSH actions still need the owner's own interactive client.
+        from src.auth_helpers import is_delegated_agent_credential
+        if is_admin_only_task_action(task_type, action) and is_delegated_agent_credential(request):
+            raise HTTPException(403, f"Action '{action}' is not available to this API token")
         if is_admin_only_task_action(task_type, action) and not _is_admin(user):
             raise HTTPException(403, f"Action '{action}' requires admin privileges")
 
@@ -482,7 +487,7 @@ def setup_task_routes(task_scheduler) -> APIRouter:
         # Block shell-executing action types for non-admins. action_run_local
         # uses subprocess.run(shell=True) and ssh_command / run_script run
         # arbitrary commands.
-        _require_admin_for_task_action(user, req.task_type, req.action)
+        _require_admin_for_task_action(request, user, req.task_type, req.action)
         if req.model:
             from src.model_policy import require_model_allowed_for_owner
             require_model_allowed_for_owner(
@@ -776,7 +781,7 @@ def setup_task_routes(task_scheduler) -> APIRouter:
 
             next_task_type = req.task_type if req.task_type is not None else task.task_type
             next_action = req.action if req.action is not None else task.action
-            _require_admin_for_task_action(user, next_task_type, next_action)
+            _require_admin_for_task_action(request, user, next_task_type, next_action)
 
             if req.name is not None:
                 task.name = req.name
@@ -916,7 +921,7 @@ def setup_task_routes(task_scheduler) -> APIRouter:
                 raise HTTPException(404, "Task not found")
             if user and task.owner != user:
                 raise HTTPException(403, "Access denied")
-            _require_admin_for_task_action(user, task.task_type, task.action)
+            _require_admin_for_task_action(request, user, task.task_type, task.action)
             task.status = "active"
             if (task.trigger_type or "schedule") == "schedule":
                 task.next_run = compute_next_run(
@@ -979,7 +984,7 @@ def setup_task_routes(task_scheduler) -> APIRouter:
                 raise HTTPException(404, "Task not found")
             if user and task.owner != user:
                 raise HTTPException(403, "Access denied")
-            _require_admin_for_task_action(user, task.task_type, task.action)
+            _require_admin_for_task_action(request, user, task.task_type, task.action)
         finally:
             db.close()
         started = await task_scheduler.run_task_now(task_id, force=force)

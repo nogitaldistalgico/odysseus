@@ -95,6 +95,15 @@ def resolve_foreground_model_policy(
         ]
         if not entries:
             return ForegroundModelPolicy()
+    # Fork: a passthrough model (src/passthrough.py) is never a fallback; it
+    # would receive another model's full context.
+    from src.passthrough import is_passthrough_model
+    entries = [
+        entry for entry in entries
+        if not (isinstance(entry, dict) and is_passthrough_model(entry.get("model")))
+    ]
+    if not entries:
+        return ForegroundModelPolicy()
     entries = entries[:MAX_FOREGROUND_FALLBACKS]
 
     if resolve_fallback_entries is not _DEFAULT_FALLBACK_ENTRY_RESOLVER:

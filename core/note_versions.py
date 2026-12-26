@@ -55,17 +55,18 @@ def latest_version(db, note_id: str) -> Optional[NoteVersion]:
 
 
 def record_version(db, note, before: dict, source: str, *, author: Optional[str] = None,
-                   session_id: Optional[str] = None) -> Optional[NoteVersion]:
+                   session_id: Optional[str] = None, force: bool = False) -> Optional[NoteVersion]:
     """Keep `before` (a `snapshot()` taken before the change) as a version of `note`.
 
     Call after the change is applied to `note` and before the commit, so the
     version lands with the change or not at all. Returns the new row, or None
     when nothing is kept (no change to the versioned columns, or a save by
-    the same person inside the gap).
+    the same person inside the gap). ``force`` keeps one inside the gap too
+    (fork: a write that never said which version it replaces).
     """
     if content_digest(before) == content_digest(snapshot(note)):
         return None
-    if source == SOURCE_USER:
+    if source == SOURCE_USER and not force:
         last = latest_version(db, note.id)
         if (last is not None and last.source == SOURCE_USER
                 and (last.author or None) == (author or None)

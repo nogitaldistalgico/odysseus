@@ -16,6 +16,8 @@ Für Assistenten, die ihren Kontext selbst verwalten. Chats mit einem Modell, da
 
 Code: `src/passthrough.py` (`is_passthrough_model` ist die einzige Entscheidungsstelle, gespiegelt in `static/js/passthrough.js`), Aufrufe in `routes/chat_routes.py`, `routes/chat_helpers.py`, `src/chat_handler.py`, `src/context_compactor.py`, `src/task_endpoint.py`, `routes/session_routes.py`, `routes/history/history_routes.py`. Tests: `tests/test_passthrough_*.py`.
 
+Jede Anfrage geht genau einmal an das Modell: keine automatische Wiederholung, keine Antwort aus dem Cache, kein Wechsel auf ein anderes Modell und kein Kürzen des Verlaufs.
+
 Wer neue Kontext-Einspeisungen, Eskalationen oder Modell-Fallbacks einbaut, prüft sie gegen `is_passthrough_model`.
 
 ## Chat-Endpunkte: 409 statt stillem Wechsel
@@ -42,9 +44,10 @@ Code: `routes/endpoint_route_guard.py`, Aufrufe in `routes/chat_routes.py`. Test
 ## API-Tokens für Companion-Clients
 
 - Kalender, Notizen, Tasks und Research akzeptieren Bearer-Tokens und arbeiten im Namen des Token-Besitzers (`require_user_api_aware` in `src/auth_helpers.py`). Upstream lässt dort keine Tokens zu.
-- Chat, Sitzungen, Uploads, Tasks und Research brauchen das Token-Recht `chat`, E-Mail braucht `email:read`, `email:draft` oder `email:send` (wie Upstream).
+- Chat, Sitzungen, Uploads, Kalender, Notizen, Tasks und Research brauchen das Token-Recht `chat`, E-Mail braucht `email:read`, `email:draft` oder `email:send` (wie Upstream).
 - Einen vom Agenten vorbereiteten E-Mail-Entwurf gibt ein Token nur frei, wenn es `agent:privileged` und `email:send` hat (`require_email_approval` in `routes/email/email_helpers.py`). Upstream erlaubt das nur im Browser.
-- Notizen: Der Browser muss beim Speichern und Abhaken `body_revision` oder `base_updated_at` mitschicken, sonst antwortet der Server mit 409. Für Bearer-Tokens ist die Angabe freiwillig. Eine veraltete Angabe ergibt auch dort 409. Tests: `tests/test_companion_client_contracts.py`.
+- Notizen: Der Browser muss beim Speichern und Abhaken `body_revision` oder `base_updated_at` mitschicken, sonst antwortet der Server mit 409. Für Bearer-Tokens ist die Angabe freiwillig. Der ersetzte Stand bleibt dann immer als Version erhalten. Eine veraltete Angabe ergibt auch dort 409. Wer eine Notiz mitbenutzt, verwaltet nur der Browser. Tests: `tests/test_companion_client_contracts.py`.
+- Tasks mit Shell- oder SSH-Aktionen legt ein Token nur mit `agent:privileged` an oder startet sie.
 - Token-Scope `agent:privileged`: hebt für diesen Token die Agent-Tool-Grenze und die Sperre beim Fortsetzen nach Tool-Freigaben auf (`is_delegated_agent_credential`). Gesetzt wird er pro Token im Admin-Panel.
 
 ## Spracheingabe: Audioformat

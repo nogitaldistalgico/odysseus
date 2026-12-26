@@ -863,6 +863,12 @@ def setup_note_routes(task_scheduler=None, upload_handler=None):
                     request.state.owner_created = created
         return user
 
+    def _refuse_token(request: Request) -> None:
+        # Fork: _owner admits bearer tokens; who a note is shared with stays a
+        # browser matter, like POST /share.
+        if is_delegated_credential(request):
+            raise HTTPException(403, "API tokens cannot manage note sharing")
+
     def _commit_note_route(
         db_session,
         user_name: Optional[str] = None,
@@ -1186,8 +1192,8 @@ def setup_note_routes(task_scheduler=None, upload_handler=None):
     def _update_note_once(user: Optional[str], note_id: str, body: NoteUpdate,
                           stamps: Optional[dict] = None, token_required: bool = True) -> Dict[str, Any]:
         # Fork: ``token_required`` is False for bearer API tokens. The iOS
-        # client predates the concurrency tokens; the version history keeps
-        # whatever such a write replaces. A token that is sent is still checked.
+        # client predates the concurrency tokens, so such a write always keeps
+        # what it replaces as a version. A token that is sent is still checked.
         db = SessionLocal()
         leases = contextlib.ExitStack()
         try:
@@ -1272,7 +1278,8 @@ def setup_note_routes(task_scheduler=None, upload_handler=None):
 
             _refuse_oversize(sized_fields(note), sizes_before)
             _reserve_new_note_uploads(db, user, refs_before, note)
-            record_version(db, note, before, SOURCE_USER, author=user)
+            record_version(db, note, before, SOURCE_USER, author=user,
+                           force=not token_required and body.base_updated_at is None and body.body_revision is None)
             # Right before the compare-and-swap: the guard takes the write lock.
             if guarded and not _guard_body(db, note, expected_body, user=user):
                 db.rollback()
@@ -1482,7 +1489,8 @@ def setup_note_routes(task_scheduler=None, upload_handler=None):
                     note.content, item = toggle_task(note.content, target, body.done if body else None)
                 except IndexError:
                     raise HTTPException(400, f"Item index {index} out of range")
-                record_version(db, note, before, SOURCE_USER, author=user)
+                record_version(db, note, before, SOURCE_USER, author=user,
+                               force=body is None or (body.base_updated_at is None and body.body_revision is None))
                 return item
 
             try:
@@ -1542,6 +1550,7 @@ def setup_note_routes(task_scheduler=None, upload_handler=None):
     # --- SHARING ---
     @router.get("/{note_id}/shares")
     def list_shares(request: Request, note_id: str):
+        _refuse_token(request)
         user = _owner(request)
         db = SessionLocal()
         try:
@@ -1601,6 +1610,7 @@ def setup_note_routes(task_scheduler=None, upload_handler=None):
     @router.delete("/{note_id}/share/{username}")
     def unshare_note(request: Request, note_id: str, username: str):
         """The owner removes anyone; a collaborator can only remove themselves."""
+        _refuse_token(request)
         user = _owner(request)
         target = sharing.normalize_user(username)
         db = SessionLocal()

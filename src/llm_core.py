@@ -3323,7 +3323,12 @@ async def llm_call_async(
         thinking_mode=thinking_mode, reasoning_effort=reasoning_effort,
         **_sampling_cache_kwargs(url, model),
     )
-    cached_response = _get_cached_response(cache_key)
+    # Fork: a passthrough model (src/passthrough.py) acts on every request, so
+    # each one is sent exactly once: no cached answer and no retry.
+    passthrough = is_passthrough_model(model)
+    if passthrough:
+        max_retries = 1
+    cached_response = None if passthrough else _get_cached_response(cache_key)
     if cached_response:
         logger.debug(f"Returning cached response for key: {cache_key}")
         if return_model_metadata:
@@ -3492,11 +3497,12 @@ async def llm_call_async(
                     response = _parse_ollama_response(data)
                 else:
                     response = _nonstream_openai_response_text(data["choices"][0]["message"])
-                _set_cached_response(
-                    cache_key,
-                    response,
-                    actual_model=actual_model,
-                )
+                if not passthrough:
+                    _set_cached_response(
+                        cache_key,
+                        response,
+                        actual_model=actual_model,
+                    )
                 return (
                     (response, actual_model)
                     if return_model_metadata
@@ -5977,9 +5983,12 @@ async def stream_llm_with_fallback(candidates, messages, **kwargs):
                     "max_tokens": bounded_max_tokens,
                 }
 
+        # Fork: a passthrough model (src/passthrough.py) gets every turn exactly
+        # once. The agent behind it may have acted on the first request already,
+        # so none of the recovery paths may resend it.
         candidate_stream = stream_llm(
             url, model, candidate_messages, headers=headers, **candidate_kwargs,
-        ) if strict_settlement else _stream_candidate_with_context_recovery(
+        ) if strict_settlement or is_passthrough_model(model) else _stream_candidate_with_context_recovery(
             url,
             model,
             candidate_messages,
@@ -5999,10 +6008,8 @@ async def stream_llm_with_fallback(candidates, messages, **kwargs):
                 if candidate_capability_recovery_factory is not None
                 else None
             ),
-            # Fork: never resend a turn to a passthrough model (src/passthrough.py).
-            # The agent behind it may have acted on the first request already.
-            retry_degenerate_stream_once=retry_degenerate_stream_once and not is_passthrough_model(model),
-            retry_transient_precontent=len(cands) == 1 and not is_passthrough_model(model),
+            retry_degenerate_stream_once=retry_degenerate_stream_once,
+            retry_transient_precontent=len(cands) == 1,
         )
         try:
             async for chunk in candidate_stream:
