@@ -14,7 +14,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from core.middleware import INTERNAL_TOOL_USER
 from src.endpoint_resolver import resolve_endpoint
-from src.auth_helpers import _auth_disabled, get_current_user, effective_user
+from src.auth_helpers import _auth_disabled, get_current_user
 from src.owner_identity import REQUEST_SENTINEL_OWNERS
 from src.constants import DEEP_RESEARCH_DIR
 from src import shutdown as _shutdown
@@ -212,11 +212,13 @@ def setup_research_routes(research_handler, session_manager=None) -> APIRouter:
     router = APIRouter(tags=["research"])
 
     def _require_user(request: Request) -> str:
-        """All research endpoints require an authenticated user. Research
-        data isn't owner-scoped in the on-disk JSON yet, so we at least
-        block anonymous access. Multi-tenant deploys should additionally
-        verify the session belongs to this user."""
-        user = effective_user(request)
+        """All research endpoints require an authenticated user (or explicit
+        AUTH_ENABLED=false local mode). Fork: a bearer token with the chat
+        scope acts for its owner; upstream refuses every token here."""
+        from src.auth_helpers import is_delegated_credential, require_api_token_scope
+        if is_delegated_credential(request):
+            return require_api_token_scope(request, "chat")
+        user = get_current_user(request)
         if not user:
             if _auth_disabled():
                 return ""

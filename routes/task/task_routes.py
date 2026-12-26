@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from core.database import SessionLocal, ScheduledTask, TaskRun, NotificationLog
 from core.constants import internal_api_base
-from src.auth_helpers import require_user_api_aware, storage_owner_for_request
+from src.auth_helpers import get_current_user, storage_owner_for_request
 from src.constants import DATA_DIR, EMAIL_URGENCY_CACHE_DIR
 from src.endpoint_resolver import resolve_owner_registered_endpoint_url
 from src.task_action_policy import (
@@ -308,9 +308,12 @@ def setup_task_routes(task_scheduler) -> APIRouter:
     router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
     def _owner(request: Request):
-        # Bearer tokens resolve to their owner. Single-user mode (auth off)
-        # keeps None, not "", as the owner of new tasks.
-        return require_user_api_aware(request) or None
+        # Fork: a bearer token with the chat scope acts for its owner;
+        # upstream refuses every token here.
+        from src.auth_helpers import is_delegated_credential, require_api_token_scope
+        if is_delegated_credential(request):
+            return require_api_token_scope(request, "chat")
+        return get_current_user(request)
 
     def _notification_owner(request: Request):
         # With AUTH_ENABLED=false no request carries a user, so fall back to

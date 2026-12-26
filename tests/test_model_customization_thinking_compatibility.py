@@ -189,6 +189,8 @@ async def test_nonstreaming_chat_guards_unsupported_thinking_mode(monkeypatch):
     from src.auth_helpers import require_chat_api_token_scope
     app = FastAPI()
     app.dependency_overrides[require_chat_api_token_scope] = lambda: None
+    # Fork: the endpoint route guard has its own tests (test_endpoint_route_guard.py).
+    monkeypatch.setattr(chat_routes, "guard_selected_route", lambda *a, **k: None)
     monkeypatch.setattr(chat_routes, "_verify_session_owner", lambda *a, **k: None)
     monkeypatch.setattr(chat_routes, "_clear_orphaned_session_endpoint", lambda *a, **k: False)
     monkeypatch.setattr(chat_routes, "require_api_token_scope", lambda *a, **k: None)
