@@ -378,9 +378,12 @@ def setup_webhook_routes(
 
         messages = [{"role": m.role, "content": m.content} for m in sess.history]
 
+        from src.passthrough import apply_passthrough_chat_header
+        headers = dict(sess.headers or {})
+        apply_passthrough_chat_header(headers, sess.model, session_id)
         reply = await llm_call_async(
             sess.endpoint_url, sess.model, messages,
-            headers=sess.headers, timeout=120, session_id=session_id,
+            headers=headers, timeout=120,
         )
         sess.add_message(ChatMessage("assistant", reply))
         session_manager.save_sessions()

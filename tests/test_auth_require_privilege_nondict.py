@@ -132,7 +132,7 @@ def test_every_route_privilege_works_for_a_user_and_an_admin(monkeypatch, key):
 def test_every_checked_key_is_a_default_privilege():
     """A key missing from DEFAULT_PRIVILEGES would now refuse every user, so
     every key passed to require_privilege anywhere must be listed there."""
-    pattern = re.compile(r"require_privilege\(\s*[\w.]+\s*,\s*(?:privilege\s*=\s*)?(['\"])(\w+)\1")
+    pattern = re.compile(r"require_privilege(?:_api_aware)?\(\s*[\w.]+\s*,\s*(?:privilege\s*=\s*)?(['\"])(\w+)\1")
     found = set()
     for path in ROOT.rglob("*.py"):
         rel = path.relative_to(ROOT).parts

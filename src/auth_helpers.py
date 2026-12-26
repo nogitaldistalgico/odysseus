@@ -226,7 +226,11 @@ def require_privilege(request: Request, key: str) -> str:
     AUTH_ENABLED=false the operator has opted out of accounts, and a
     privilege that cannot be read is still allowed there, as before.
     """
-    user = require_user(request)
+    return _check_privilege(request, require_user(request), key)
+
+
+def _check_privilege(request: Request, user: str, key: str) -> str:
+    """The privilege check behind require_privilege for a resolved user."""
     if not user:
         return user
     fail_closed = not _auth_disabled()
@@ -264,31 +268,8 @@ def require_user_api_aware(request: Request) -> str:
 def require_privilege_api_aware(request: Request, key: str) -> str:
     """Allow both browser sessions and API tokens, but enforce privilege.
     Used for endpoints like Research that the iOS app accesses. A token needs
-    the chat scope."""
-    if _is_api_token_request(request):
-        user = require_api_token_scope(request, "chat")
-    else:
-        user = require_user(request)
-
-    if not user:
-        return user
-        
-    auth_mgr = getattr(request.app.state, "auth_manager", None)
-    if auth_mgr is None:
-        return user
-        
-    try:
-        privs = auth_mgr.get_privileges(user) or {}
-    except Exception:
-        return user
-        
-    if not isinstance(privs, dict):
-        privs = {}
-        
-    if not privs.get(key, True):
-        raise HTTPException(403, f"Your account is not allowed to {key.replace('_', ' ')}.")
-        
-    return user
+    the chat scope, and its owner the privilege."""
+    return _check_privilege(request, require_user_api_aware(request), key)
 
 
 def owner_filter(query, model_cls, user: str, *, include_shared: bool = True):
