@@ -599,6 +599,10 @@ class StudioMedia(TimestampMixin, Base):
     cost_basis         = Column(String, nullable=True)
     estimated_cost_usd = Column(Float, nullable=True)
     source_media_ids   = Column(Text, nullable=True)     # JSON list: every Studio item used as a source
+    # Parts of a result (layers, an SVG, single frames) are items of their own
+    # that name their parent and stay out of the library.
+    parent_media_id    = Column(String, nullable=True, index=True)
+    outputs            = Column(Text, nullable=True)     # JSON list on the parent
 
     __table_args__ = (
         Index('ix_studio_media_active', 'is_active', 'created_at'),
@@ -3176,12 +3180,18 @@ def _migrate_add_studio_media_columns():
             ("cost_basis", "VARCHAR"),
             ("estimated_cost_usd", "FLOAT"),
             ("source_media_ids", "TEXT"),
+            ("parent_media_id", "VARCHAR"),
+            ("outputs", "TEXT"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE studio_media ADD COLUMN {name} {ddl}")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS ix_studio_media_owner_active_created "
             "ON studio_media(owner, is_active, created_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_studio_media_parent_media_id "
+            "ON studio_media(parent_media_id)"
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS ix_studio_media_job_status "

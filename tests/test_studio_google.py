@@ -120,6 +120,42 @@ def test_8k_from_a_2k_image_is_possible():
     assert g.build_upscale(_png((2048, 2048)), "8K").cost["usd"] == pytest.approx(0.3419, abs=1e-4)
 
 
+def _config(order):
+    return order.body["generationConfig"]
+
+
+def test_a_cutout_asks_for_transparency_in_the_shape_of_the_source():
+    order = g.build_cutout(_png((1600, 900)), "the dog", None)
+    assert _config(order)["imageConfig"] == {"aspectRatio": "16:9", "imageSize": "2K", "background": "TRANSPARENT"}
+    text = order.body["contents"][0]["parts"][1]["text"]
+    assert text.endswith("the dog") and "white" not in text and "checker" not in text
+    assert g.build_cutout(_png(), "", None).body["contents"][0]["parts"][1]["text"].endswith("the main subject")
+
+
+def test_layers_think_hard_and_leave_the_background_opaque():
+    order = g.build_layers(_png(), "", "2K", 5)
+    assert _config(order)["thinkingConfig"] == {"thinkingLevel": "HIGH"}
+    assert "background" not in _config(order)["imageConfig"]  # TRANSPARENT would hollow out the first layer
+    assert "into 5 separate" in order.body["contents"][0]["parts"][1]["text"]
+    assert order.cost["usd"] > 5 * 1680 * 30e-6
+
+
+def test_a_vector_uses_its_own_task():
+    assert _config(g.build_vectorize(_png(), "", None))["imageConfig"]["task"] == "SVG_LAYERING"
+    assert "2K" in _refused(lambda: g.build_vectorize(_png(), "", "8K"))
+
+
+def test_stacked_layers_look_like_the_whole():
+    dot = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    dot.paste((255, 0, 0, 255), (0, 0, 32, 64))
+    out = io.BytesIO()
+    dot.save(out, "PNG")
+    result = g.stack_layers([("image/jpeg", _png((64, 64), (0, 0, 255), fmt="JPEG")), ("image/png", out.getvalue())])
+    image = Image.open(io.BytesIO(result.main)).convert("RGB")
+    assert image.getpixel((5, 5)) == (255, 0, 0) and image.getpixel((60, 5))[2] > 250
+    assert [role for role, _ in result.parts] == ["background", "layer"]
+
+
 def _answer(*parts, reason="STOP", **extra):
     return {"candidates": [{"content": {"parts": list(parts)}, "finishReason": reason}], **extra}
 
@@ -130,7 +166,7 @@ def _image_part(data=b"img", **extra):
 
 def test_drafts_and_text_are_skipped():
     answer = _answer({"text": "ok"}, _image_part(b"draft", thought=True), _image_part(b"final"))
-    assert g.parse_images(answer) == [b"final"]
+    assert g.parse_outputs(answer) == [("image/png", b"final")]
 
 
 @pytest.mark.parametrize(("answer", "code"), [
@@ -143,7 +179,7 @@ def test_drafts_and_text_are_skipped():
 ])
 def test_missing_images_say_why(answer, code):
     with pytest.raises(StudioError) as exc:
-        g.parse_images(answer)
+        g.parse_outputs(answer)
     assert exc.value.error_code == code
 
 

@@ -616,7 +616,8 @@ class CostEstimateRequest(BaseModel):
     quality: Optional[str] = None
     output_count: int = Field(default=1, ge=1, le=10)
     # One of image-ops; resolution is then the size of the result.
-    operation: Optional[Literal["inpaint", "upscale"]] = None
+    operation: Optional[Literal["inpaint", "upscale", "cutout", "layers", "vectorize"]] = None
+    layer_count: int = Field(default=4, ge=3, le=6)
     prompt: str = ""
 
 
@@ -638,13 +639,13 @@ async def _estimate(req: CostEstimateRequest) -> Dict[str, Any]:
 
     if req.operation:
         from routes.studio import studio_google as google
-        size = str(req.resolution or ("2K" if req.operation == "upscale" else "1K")).upper()
+        size = str(req.resolution or ("2K" if req.operation in ("upscale", "vectorize") else "1K")).upper()
         if size not in google.IMAGE_TOKENS:
             raise HTTPException(422, f"Unknown resolution '{req.resolution}'.")
         # The source always goes along, for an edit also its mask.
-        inputs = 1 if req.operation == "upscale" else 2 + max(0, req.reference_image_count)
+        inputs = 2 + max(0, req.reference_image_count) if req.operation == "inpaint" else 1
         return {
-            **google.estimate(req.operation, size, inputs, req.prompt),
+            **google.estimate(req.operation, size, inputs, req.prompt, req.layer_count),
             "model": google.GOOGLE_MODEL_ID, "duration": None, "currency": "USD",
         }
 
@@ -775,7 +776,9 @@ def studio_library(
     db = SessionLocal()
     try:
         try:
-            q = db.query(StudioMedia).filter(StudioMedia.is_active == True)
+            q = db.query(StudioMedia).filter(
+                StudioMedia.is_active == True, StudioMedia.parent_media_id.is_(None),
+            )
             q = _owner_filter(q, user)
             total = q.count()
             rows = q.order_by(StudioMedia.created_at.desc()).offset(offset).limit(limit).all()
@@ -808,6 +811,12 @@ def get_studio_media(request: Request, filename: str):
         path = os.path.join(STUDIO_MEDIA_DIR, filename)
         if not os.path.exists(path):
             raise HTTPException(404, "File not found on disk")
+        if filename.lower().endswith(".svg"):
+            # An SVG can carry scripts, and this is the app's own origin.
+            return FileResponse(path, media_type="image/svg+xml", filename=filename, headers={
+                "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+                "X-Content-Type-Options": "nosniff",
+            })
         return FileResponse(path)
     finally:
         db.close()
@@ -1466,9 +1475,10 @@ async def _run_local_photo_job(media_id: str, base: str, headers: dict, payload:
     await _run_photo_job(media_id, _produce, "local_failed")
 
 
-async def _run_photo_job(media_id: str, produce, failed_code: str, cost_basis: str = "provider") -> None:
+async def _run_photo_job(media_id: str, produce, failed_code: str, cost_basis: str = "provider", add_parts=None) -> None:
     """Finish a pending photo with what *produce* returns:
-    ``(image_bytes, content_type, url, cost)``."""
+    ``(image_bytes, content_type, url, cost)``. *add_parts* may add rows for
+    further results to the same commit."""
     filename = filepath = None
     error = error_code = cost = None
     try:
@@ -1501,6 +1511,8 @@ async def _run_photo_job(media_id: str, produce, failed_code: str, cost_basis: s
             m.error = m.error_code = None
             _set_image_size(m, filepath)
             _set_cost(m, cost, cost_basis)
+            if add_parts is not None:
+                add_parts(db, m)
         else:
             m.job_status = "failed"
             m.error = error[:2000]

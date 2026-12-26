@@ -50,12 +50,12 @@ def _owner_filter(q, user, model_cls=StudioMedia):
         return q
     return q.filter(False)
 
-def _source_ids(media: StudioMedia) -> Optional[list]:
+def _json_list(raw: Optional[str]) -> Optional[list]:
     try:
-        ids = json.loads(media.source_media_ids) if media.source_media_ids else None
+        value = json.loads(raw) if raw else None
     except ValueError:
         return None
-    return ids if isinstance(ids, list) else None
+    return value if isinstance(value, list) else None
 
 
 def _media_to_dict(media: StudioMedia) -> Dict[str, Any]:
@@ -88,7 +88,8 @@ def _media_to_dict(media: StudioMedia) -> Dict[str, Any]:
         "cost_usd": media.cost_usd,
         "cost_basis": media.cost_basis,
         "estimated_cost_usd": media.estimated_cost_usd,
-        "source_media_ids": _source_ids(media),
+        "source_media_ids": _json_list(media.source_media_ids),
+        "outputs": _json_list(media.outputs),
         "created_at": media.created_at.isoformat() if media.created_at else None,
         "updated_at": media.updated_at.isoformat() if media.updated_at else None,
     }

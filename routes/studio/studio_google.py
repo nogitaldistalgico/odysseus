@@ -1,7 +1,7 @@
 """Nano Banana 3 directly at Google, for what OpenRouter does not offer.
 
 OpenRouter covers prompts, references, sizes up to 8K and transparency.
-Editing under a mask and upscaling exist only in Google's own API:
+Editing under a mask, upscaling, layers and SVG exist only in Google's own API:
 https://aistudio.google.com/docs/image-generation (read 2026-12-26).
 
 This module knows the format and its limits and touches neither the network
@@ -30,6 +30,12 @@ INPUT_IMAGE_TOKENS = 1120
 # Thinking cannot be switched off for edits and its length is not known up
 # front. Google's own example used about 550 tokens.
 THINKING_ALLOWANCE = 1000
+# Layers think at the highest level; an SVG is billed as text up to the
+# model's output limit, plus the pictures embedded in it.
+_LAYER_THINKING = 4000
+_SVG_MAX_TOKENS = 65536
+_SVG_IMAGES = 6
+ASPECT_RATIOS = ("1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9")
 # USD per token, https://aistudio.google.com/docs/models/gemini-nano-banana-3
 INPUT_USD, TEXT_USD, IMAGE_USD = 1.5e-6, 7.5e-6, 30e-6
 
@@ -53,14 +59,20 @@ class GoogleOrder(NamedTuple):
     mask: Any = None
 
 
-def estimate(operation: str, image_size: str, input_images: int, prompt: str = "") -> Dict[str, Any]:
-    """USD for one order. Google publishes everything but the thinking length."""
-    usd = IMAGE_TOKENS[image_size] * IMAGE_USD + input_images * INPUT_IMAGE_TOKENS * INPUT_USD
-    basis = f"1 {image_size} image + {input_images} input images"
+def estimate(
+    operation: str, image_size: str, input_images: int, prompt: str = "", layer_count: int = 4,
+) -> Dict[str, Any]:
+    """The most one order should cost in USD. Google publishes every price but
+    not how long the model thinks or how many layers it really returns."""
+    # The model does not always keep to the number of layers: one spare.
+    images = {"layers": layer_count + 1, "vectorize": _SVG_IMAGES}.get(operation, 1)
+    text = {"upscale": 0, "layers": _LAYER_THINKING, "vectorize": _SVG_MAX_TOKENS}.get(operation, THINKING_ALLOWANCE)
+    usd = images * IMAGE_TOKENS[image_size] * IMAGE_USD + input_images * INPUT_IMAGE_TOKENS * INPUT_USD
+    basis = f"{images} {image_size} image{'s' if images > 1 else ''} + {input_images} input images"
     if operation != "upscale":
         # One token per character is more than any language needs.
-        usd += THINKING_ALLOWANCE * TEXT_USD + len(prompt) * INPUT_USD
-        basis += f" + {THINKING_ALLOWANCE} thinking tokens"
+        usd += text * TEXT_USD + len(prompt) * INPUT_USD
+        basis += f" + up to {text} text tokens"
     return {"usd": round(usd, 4), "basis": basis, "sku": "token"}
 
 
@@ -187,6 +199,71 @@ def build_upscale(source: bytes, image_size: str) -> GoogleOrder:
     )
 
 
+def _nearest_ratio(width: int, height: int) -> str:
+    def _distance(label: str) -> float:
+        w, h = label.split(":")
+        return abs(math.log(int(w) / int(h)) - math.log(width / height))
+    return min(ASPECT_RATIOS, key=_distance)
+
+
+def _own_size(image) -> str:
+    """The published step closest to what the source already has."""
+    megapixels = image.width * image.height / 1e6
+    return "1K" if megapixels <= 1.2 else "2K" if megapixels <= 4.8 else "4K"
+
+
+def _whole_image_order(
+    operation: str, source: bytes, instruction: str, prompt: str, image_size: Optional[str],
+    config: Dict[str, Any], layer_count: int = 4, **generation,
+) -> GoogleOrder:
+    image, part = _as_sent(source, "source", _UPSCALE_MAX_PIXELS)
+    _check_ratio(image.width, image.height, "source")
+    size = image_size or _own_size(image)
+    text = f"{instruction} {prompt}".strip()
+    return GoogleOrder(
+        {
+            "contents": [{"role": "user", "parts": [part, {"text": text}]}],
+            "generationConfig": {
+                "responseModalities": ["TEXT", "IMAGE"],
+                "imageConfig": {"aspectRatio": _nearest_ratio(image.width, image.height), "imageSize": size, **config},
+                **generation,
+            },
+        },
+        estimate(operation, size, 1, text, layer_count),
+    )
+
+
+def build_cutout(source: bytes, prompt: str, image_size: Optional[str]) -> GoogleOrder:
+    # No word about the background's look: "white" or "checkerboard" in the
+    # prompt gets painted instead of left out.
+    subject = prompt.strip() or "the main subject"
+    return _whole_image_order(
+        "cutout", source,
+        "Isolate one object from this image and leave everything around it empty. Keep its shape, colours, "
+        "details and position exactly as they are. The object:", subject, image_size, {"background": "TRANSPARENT"},
+    )
+
+
+def build_layers(source: bytes, prompt: str, image_size: Optional[str], layer_count: int) -> GoogleOrder:
+    # There is no field for layers; Google documents this wording.
+    return _whole_image_order(
+        "layers", source,
+        f"Decompose this image into {layer_count} separate full-canvas registered layers. The first is the complete "
+        "background with every removed object filled in. Each further one shows a single foreground element at its "
+        "original position with everything else transparent, ordered from back to front.",
+        prompt, image_size, {}, layer_count, thinkingConfig={"thinkingLevel": "HIGH"},
+    )
+
+
+def build_vectorize(source: bytes, prompt: str, image_size: Optional[str]) -> GoogleOrder:
+    if image_size in ("4K", "8K"):
+        raise _refuse("An SVG is made at 2K at most.")
+    return _whole_image_order(
+        "vectorize", source, "Convert this image into a clean SVG with named groups and real text.",
+        prompt, image_size or "2K", {"task": "SVG_LAYERING"},
+    )
+
+
 def error_code(status: int, body: Any) -> str:
     """Google bills no request it answers with an HTTP error, so none of these
     is "unknown" (https://aistudio.google.com/docs/billing.md)."""
@@ -204,8 +281,9 @@ def error_code(status: int, body: Any) -> str:
     return "invalid_request"
 
 
-def parse_images(data: Any) -> List[bytes]:
-    """The finished images, without the drafts of the thinking phase."""
+def parse_outputs(data: Any) -> List[Tuple[str, bytes]]:
+    """``(mime type, bytes)`` of every finished image in Google's order,
+    without the drafts of the thinking phase."""
     data = data if isinstance(data, dict) else {}
     candidates = data.get("candidates") or []
     if not candidates:
@@ -218,7 +296,7 @@ def parse_images(data: Any) -> List[bytes]:
     if reason in _BLOCKED:
         raise StudioError(502, f"Google's content filter withheld the image ({reason}).", "content_blocked")
     images = [
-        base64.b64decode(part["inlineData"]["data"])
+        (part["inlineData"]["mimeType"], base64.b64decode(part["inlineData"]["data"]))
         for part in (candidate.get("content") or {}).get("parts") or []
         if isinstance(part, dict) and part.get("inlineData") and not part.get("thought")
         and str(part["inlineData"].get("mimeType", "")).startswith("image/")
@@ -236,11 +314,49 @@ def computed_cost(data: Any) -> Optional[float]:
     if not isinstance(usage, dict) or not usage.get("candidatesTokenCount"):
         return None
     details = usage.get("candidatesTokensDetails") or []
-    image = sum(d.get("tokenCount") or 0 for d in details if d.get("modality") == "IMAGE")
-    if not image:
+    if not details:
         return None
+    image = sum(d.get("tokenCount") or 0 for d in details if d.get("modality") == "IMAGE")
     text = max(0, usage["candidatesTokenCount"] - image) + (usage.get("thoughtsTokenCount") or 0)
     return round((usage.get("promptTokenCount") or 0) * INPUT_USD + text * TEXT_USD + image * IMAGE_USD, 6)
+
+
+class Result(NamedTuple):
+    """What an order ends as: the item in the library and its parts."""
+    main: bytes
+    parts: List[Tuple[str, bytes]]  # (role, bytes); a "vector" is an SVG
+
+
+def single(outputs: List[Tuple[str, bytes]]) -> Result:
+    for mime, data in outputs:
+        if mime != "image/svg+xml":
+            return Result(data, [])
+    raise StudioError(502, "Google returned no picture.", "provider_error")
+
+
+def stack_layers(outputs: List[Tuple[str, bytes]]) -> Result:
+    """Every layer as it came, and all of them stacked as the main image."""
+    from PIL import Image
+    images = [data for mime, data in outputs if mime != "image/svg+xml"]
+    canvas = None
+    for data in images:
+        layer = _open(data, "layer", _UPSCALE_MAX_PIXELS)[0].convert("RGBA")
+        if canvas is None:
+            canvas = layer
+        else:
+            if layer.size != canvas.size:
+                layer = layer.resize(canvas.size, Image.Resampling.LANCZOS)
+            canvas = Image.alpha_composite(canvas, layer)
+    if canvas is None:
+        raise StudioError(502, "Google returned no layers.", "provider_error")
+    return Result(_png(canvas), [("layer" if i else "background", data) for i, data in enumerate(images)])
+
+
+def split_vector(outputs: List[Tuple[str, bytes]]) -> Result:
+    vectors = [data for mime, data in outputs if mime == "image/svg+xml"]
+    if not vectors:
+        raise StudioError(502, "Google returned no SVG.", "provider_error")
+    return Result(single(outputs).main, [("vector", vectors[0])])
 
 
 def keep_unmasked(result: bytes, source, mask) -> bytes:

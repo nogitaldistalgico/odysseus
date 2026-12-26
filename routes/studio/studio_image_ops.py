@@ -1,4 +1,4 @@
-"""POST /api/studio/image-ops: edits under a mask and upscaling, by Google.
+"""POST /api/studio/image-ops: masked edits, upscaling, cutouts, layers and SVG.
 
 Always a job and always with a client_request_id, because every call is paid.
 The format lives in studio_google, the once-per-id rule in studio_requests.
@@ -6,12 +6,13 @@ The format lives in studio_google, the once-per-id rule in studio_requests.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
 import uuid
 from datetime import datetime
-from typing import Any, ClassVar, Dict, List, Literal, Optional
+from typing import Any, ClassVar, Dict, List, Literal, Optional, get_args
 
 import httpx
 from fastapi import HTTPException, Request
@@ -35,14 +36,17 @@ _TIMEOUT = httpx.Timeout(connect=30.0, read=600.0, write=120.0, pool=30.0)
 
 class ImageOpRequest(PaidRequest):
     client_request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,100}$")
-    operation: Literal["inpaint", "upscale"]
+    operation: Literal["inpaint", "upscale", "cutout", "layers", "vectorize"]
     source_id: str
-    # PNG, white is changed and black stays; any size in the source's shape.
+    # inpaint: PNG, white is changed and black stays; any size in the source's shape.
     mask_id: Optional[str] = None
     prompt: str = Field(default="", max_length=20_000)
     reference_ids: List[str] = Field(default_factory=list, max_length=google.MAX_REFERENCES)
-    image_size: Literal["2K", "4K", "8K"] = "2K"  # upscale only
+    # upscale: the target, 2K by default. Otherwise the size of the source,
+    # except for inpaint, whose result always has the source's dimensions.
+    image_size: Optional[Literal["1K", "2K", "4K", "8K"]] = None
     keep_unmasked: bool = True
+    layer_count: int = Field(default=4, ge=3, le=6)
     # A repeat gets the pending item instead of waiting for the result.
     wait: ClassVar[bool] = False
 
@@ -88,7 +92,7 @@ def image_ops_status(request: Request) -> Dict[str, Any]:
     try:
         return {
             "available": bool(get_google_api_key(db)),
-            "operations": ["inpaint", "upscale"],
+            "operations": list(get_args(ImageOpRequest.model_fields["operation"].annotation)),
             "upscale_sizes": list(google.UPSCALE_SIDE),
             "max_references": google.MAX_REFERENCES,
             "monthly_limit_usd": monthly_limit(),
@@ -111,7 +115,17 @@ def _build(user, req: ImageOpRequest) -> google.GoogleOrder:
 
     source = _read(req.source_id)
     if req.operation == "upscale":
-        return google.build_upscale(source, req.image_size)
+        if req.image_size == "1K":
+            raise StudioError(422, "Upscaling starts at 2K.", "invalid_request")
+        return google.build_upscale(source, req.image_size or "2K")
+    if req.operation == "cutout":
+        return google.build_cutout(source, req.prompt, req.image_size)
+    if req.operation == "layers":
+        return google.build_layers(source, req.prompt, req.image_size, req.layer_count)
+    if req.operation == "vectorize":
+        return google.build_vectorize(source, req.prompt, req.image_size)
+    if req.image_size:
+        raise StudioError(422, "An edited image keeps the size of its source; leave image_size out.", "invalid_request")
     if not req.mask_id:
         raise StudioError(422, "mask_id is required to change a part of an image.", "invalid_request")
     return google.build_inpaint(source, _read(req.mask_id), req.prompt, [_read(i) for i in req.reference_ids])
@@ -150,8 +164,10 @@ async def _image_op(user, req: ImageOpRequest) -> Dict[str, Any]:
         stamp(media)
         db.add(media)
         db.commit()
+        parts: List[tuple] = []
         task = asyncio.create_task(studio._run_photo_job(
-            media_id, lambda: _generate(api_key, order, req.keep_unmasked), "provider_error", "computed",
+            media_id, lambda: _generate(api_key, media_id, req, order, parts), "provider_error", "computed",
+            lambda db, main: _add_parts(db, main, parts),
         ))
         studio._local_photo_jobs[media_id] = (task, None)
         return _media_to_dict(media)
@@ -159,18 +175,48 @@ async def _image_op(user, req: ImageOpRequest) -> Dict[str, Any]:
         db.close()
 
 
-async def _generate(api_key: str, order: google.GoogleOrder, keep_unmasked: bool) -> tuple:
+async def _generate(
+    api_key: str, media_id: str, req: ImageOpRequest, order: google.GoogleOrder, parts: List[tuple],
+) -> tuple:
     async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
         resp = await submit(
             client, google.GOOGLE_URL, payload=order.body, headers={"x-goog-api-key": api_key},
             source="Google", error_status=502, max_text=500, classify=google.error_code,
         )
     data = resp.json()
-    image = google.parse_images(data)[0]
-    if keep_unmasked and order.mask is not None:
-        try:
-            image = await asyncio.to_thread(google.keep_unmasked, image, order.source, order.mask)
-        except Exception:
-            # Paid for: better the image as Google sent it than none.
-            logger.exception("Restoring the unmasked area failed")
+    outputs = google.parse_outputs(data)
+    read = {"layers": google.stack_layers, "vectorize": google.split_vector}.get(req.operation, google.single)
+    async with _build_slot:
+        image, extra = await asyncio.to_thread(read, outputs)
+        if req.keep_unmasked and order.mask is not None:
+            try:
+                image = await asyncio.to_thread(google.keep_unmasked, image, order.source, order.mask)
+            except Exception:
+                # Paid for: better the image as Google sent it than none.
+                logger.exception("Restoring the unmasked area failed")
+    # Files first; the rows follow in the commit that completes the main item.
+    for role, content in extra:
+        part_id = f"st_{uuid.uuid4().hex[:12]}"
+        filename = part_id + (".svg" if role == "vector" else studio._image_extension(content, None, None))
+        with open(os.path.join(studio.STUDIO_MEDIA_DIR, filename), "wb") as f:
+            f.write(content)
+        parts.append((part_id, filename, role))
     return image, None, None, google.computed_cost(data)
+
+
+def _add_parts(db, main: StudioMedia, parts: List[tuple]) -> None:
+    if not parts:
+        return
+    outputs = []
+    for index, (part_id, filename, role) in enumerate(parts):
+        path = os.path.join(studio.STUDIO_MEDIA_DIR, filename)
+        part = StudioMedia(
+            id=part_id, filename=filename, media_type="vector" if role == "vector" else "photo",
+            prompt=main.prompt, model=main.model, owner=main.owner, job_status="completed",
+            generation_mode=main.generation_mode, parent_media_id=main.id, file_size=os.path.getsize(path),
+        )
+        if role != "vector":
+            studio._set_image_size(part, path)
+        db.add(part)
+        outputs.append({"media_id": part_id, "role": role, "index": index, "url": f"/api/studio/media/{filename}"})
+    main.outputs = json.dumps(outputs)

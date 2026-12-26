@@ -28,10 +28,11 @@ def _png(size=(1024, 1024), color=(10, 20, 30)):
     return out.getvalue()
 
 
-def _answer(image=None, **usage):
+def _answer(*images, **usage):
+    images = [i if isinstance(i, tuple) else ("image/png", i) for i in images or [_png(color=RED)]]
     return 200, {
         "candidates": [{"finishReason": "STOP", "content": {"parts": [
-            {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(image or _png(color=RED)).decode()}},
+            {"inlineData": {"mimeType": mime, "data": base64.b64encode(data).decode()}} for mime, data in images
         ]}}],
         "usageMetadata": {
             "promptTokenCount": 2240, "candidatesTokenCount": 1120, "thoughtsTokenCount": 400,
@@ -132,6 +133,47 @@ async def test_an_upscale_returns_what_google_made(studio):
     studio.answer = _answer(_png((2048, 2048), RED))
     await _op(operation="upscale", mask_id=None, prompt="", image_size="2K")
     assert (await _finish())["media"]["width"] == 2048
+
+
+def _library(user="alice"):
+    return {m["id"] for m in sr.studio_library(_request(user), offset=0, limit=100)["media"]}
+
+
+async def test_layers_hang_on_the_main_image(studio):
+    studio.answer = _answer(_png(color=RED), _png(color=(0, 9, 0)), _png(color=(0, 0, 9)))
+    await _op(operation="layers", mask_id=None, prompt="")
+    main = (await _finish())["media"]
+    assert [(o["role"], o["index"]) for o in main["outputs"]] == [("background", 0), ("layer", 1), ("layer", 2)]
+    ids = [o["media_id"] for o in main["outputs"]]
+    assert main["id"] in _library() and not _library() & set(ids)
+    # Each layer can be loaded and used as the source of the next step.
+    assert all((studio.media / o["url"].rsplit("/", 1)[1]).is_file() for o in main["outputs"])
+    await _op(client_request_id="order-0002", operation="upscale", source_id=ids[1], mask_id=None, prompt="")
+    assert (await _finish("order-0002"))["media"]["source_media_id"] == ids[1]
+
+
+async def test_an_svg_is_a_download_that_cannot_run_scripts(studio):
+    svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
+    studio.answer = _answer(("image/svg+xml", svg), _png(color=RED))
+    await _op(operation="vectorize", mask_id=None, prompt="")
+    main = (await _finish())["media"]
+    (vector,) = main["outputs"]
+    assert main["filename"].endswith(".png") and vector["role"] == "vector"
+    response = sr.get_studio_media(_request(), vector["url"].rsplit("/", 1)[1])
+    assert response.headers["content-disposition"].startswith("attachment")
+    assert response.headers["content-security-policy"].startswith("sandbox;")
+    with pytest.raises(HTTPException):
+        sr.get_studio_media(_request("bob"), vector["url"].rsplit("/", 1)[1])
+
+
+async def test_a_missing_svg_is_reported(studio):
+    await _op(operation="vectorize", mask_id=None, prompt="")
+    assert (await _finish())["error_code"] == "provider_error"
+
+
+@pytest.mark.parametrize("fields", [{"image_size": "2K"}, {"operation": "upscale", "image_size": "1K"}])
+async def test_sizes_that_make_no_sense_are_refused(studio, fields):
+    assert (await _op(**fields)).status_code == 422 and studio.posts == []
 
 
 async def test_a_repeat_is_not_paid_again(studio):
