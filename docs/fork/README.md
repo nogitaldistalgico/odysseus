@@ -91,6 +91,17 @@ Tests: `tests/test_studio_paid_requests.py`.
 
 Tests: `tests/test_studio_google.py`, `tests/test_studio_image_ops.py`.
 
+## Media Studio: Videos bearbeiten
+
+`POST /api/studio/edit-video` arbeitet mit jedem Modell, das bei OpenRouter `edit` in `supported_tasks` führt, dazu mit den älteren Modellen ohne diese Angabe. Code: `routes/studio/studio_video_edit.py`.
+
+- Freiwillig: `duration`, `resolution`, `aspect_ratio`, `generate_audio`. Ohne Angabe behält das Ergebnis, was die Vorlage hat. Was ein Modell nicht annimmt, steht in `ignored_parameters`.
+- Regeln der Anbieter sind eingebaut: Gemini Omni bekommt immer eine Dauer, xAI nie eine Einstellung, Muse eine auf 24 Bilder pro Sekunde und feste Maße umgerechnete Kopie. Zu lange Vorlagen werden vor dem Bezahlen abgewiesen.
+- Preis vorab: `estimate-cost` mit `operation: "edit_video"`, `source_video_id` und den Einstellungen.
+- `supported_tasks` steht je Videomodell in `/api/studio/models`.
+
+Tests: `tests/test_studio_video_edit.py`.
+
 ## Media Studio: Clips verbinden und Einzelbilder
 
 Beides läuft mit ffmpeg auf dem Server und kostet nichts. Code: `routes/studio/studio_clips.py`.

@@ -239,11 +239,14 @@ def video_cost_ceiling(
         if not any(key == f or key.startswith(f + "_") for f in known):
             return unknown("priced per video token" if key.startswith("video_tokens") else f"unknown price '{key}'")
 
-    has_video = "input_video" in payload
+    has_video = "input_video" in payload or any(
+        r.get("type") == "video_url" for r in payload.get("input_references") or [])
     references = [r for r in payload.get("input_references") or [] if r.get("type") != "video_url"]
     images = len(references) + len(payload.get("frame_images") or [])
     resolution = str(payload.get("resolution") or "").strip().lower() or None
-    if supported_durations:
+    if payload.get("task") == "edit" and not payload.get("duration"):
+        duration = source_duration  # an edit keeps the length of its source
+    elif supported_durations:
         # The provider makes nothing shorter than its shortest length.
         duration = max(payload.get("duration") or max(supported_durations), min(supported_durations))
     elif has_video and source_duration:

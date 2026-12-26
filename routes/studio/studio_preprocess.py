@@ -91,6 +91,7 @@ async def _fetch_video_model_constraints() -> Dict[str, Any]:
                     "description": m.get("description", ""),
                     "allowed_passthrough_parameters": m.get("allowed_passthrough_parameters", []),
                     "supported_parameters": m.get("supported_parameters", []),
+                    "supported_tasks": m.get("supported_tasks"),
                 }
             _video_constraints_cache = cache
             _video_constraints_cache_time = time.time()
@@ -363,7 +364,12 @@ def supports_real_continuation(constraints: Dict[str, Any]) -> bool:
 def supports_video_editing(constraints: Dict[str, Any]) -> bool:
     """Return *True* if the model is a video-editing model (accepts video
     input and text instructions to modify existing footage)."""
-    
+    # OpenRouter says so itself for current models; the rest is for the ones
+    # it says nothing about.
+    tasks = constraints.get("supported_tasks")
+    if isinstance(tasks, list):
+        return "edit" in tasks
+
     desc = str(constraints.get("description", "")).lower()
     
     # 1. Strong description keywords that definitively indicate video editing

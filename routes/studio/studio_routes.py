@@ -36,6 +36,7 @@ from routes.studio.studio_preprocess import (
 from routes.studio.studio_ffmpeg import (
     get_video_info, extract_last_frame, extract_frame_at, concatenate_videos, is_ffmpeg_available,
 )
+from routes.studio.studio_video_edit import conversion_command, edit_parameters, needs_conversion
 from src.s3_utils import upload_video_and_get_presigned_url
 import mimetypes
 
@@ -125,7 +126,12 @@ class VideoEditRequest(PaidRequest):
     source_video_id: str
     prompt: str
     model: Optional[str] = None
+    # Left out, the edit keeps what the source has. Settings a model does not
+    # take come back in ignored_parameters.
+    duration: Optional[int] = Field(default=None, ge=1, le=600)
+    resolution: Optional[str] = None
     aspect_ratio: Optional[str] = None
+    generate_audio: Optional[bool] = None
     media_references: Optional[List[MediaReference]] = None
     character_ids: Optional[List[str]] = None
     character_prompt_suffix: Optional[str] = None
@@ -461,6 +467,7 @@ async def _fetch_studio_models():
                             "pricing_skus": m.get("pricing_skus", {}),
                             "description": m.get("description", ""),
                             "supported_parameters": m.get("supported_parameters", []),
+                            "supported_tasks": m.get("supported_tasks"),
                             "allowed_passthrough_parameters": m.get("allowed_passthrough_parameters", []),
                         }
 
@@ -491,6 +498,7 @@ async def _fetch_studio_models():
                 
                 entry["supports_continuation"] = supports_real_continuation(c)
                 entry["supports_video_editing"] = supports_video_editing(c)
+                entry["supported_tasks"] = c.get("supported_tasks")
                 entry["pricing"] = c.get("pricing_skus", {})
                 
                 # ------------------------------------------------------
@@ -603,6 +611,7 @@ async def get_model_constraints_endpoint(request: Request, model_id: str):
         "supported_frame_images": constraints.get("supported_frame_images"),
         "supports_continuation": supports_real_continuation(constraints),
         "supports_video_editing": supports_video_editing(constraints),
+        "supported_tasks": constraints.get("supported_tasks"),
         "supports_character_reference": supports_character_reference(constraints),
     }
 
@@ -618,7 +627,8 @@ class CostEstimateRequest(BaseModel):
     quality: Optional[str] = None
     output_count: int = Field(default=1, ge=1, le=10)
     # One of image-ops; resolution is then the size of the result.
-    operation: Optional[Literal["inpaint", "upscale", "cutout", "layers", "vectorize"]] = None
+    operation: Optional[Literal["inpaint", "upscale", "cutout", "layers", "vectorize", "edit_video"]] = None
+    source_video_id: Optional[str] = None  # edit_video: its length decides the price
     layer_count: int = Field(default=4, ge=3, le=6)
     prompt: str = ""
 
@@ -632,8 +642,57 @@ async def estimate_cost(request: Request, req: CostEstimateRequest):
     user commits to a run. Token-priced models return usd=null with a reason
     rather than a guessed figure.
     """
-    require_studio_privilege(request)
+    user = require_studio_privilege(request)
+    if req.operation == "edit_video":
+        return await _estimate_video_edit(user, req)
     return await _estimate(req)
+
+
+async def _estimate_video_edit(user, req: CostEstimateRequest) -> Dict[str, Any]:
+    """The most editing this video with these settings can cost."""
+    from routes.studio.studio_pricing import video_cost_ceiling
+
+    if not req.source_video_id:
+        raise HTTPException(422, "source_video_id is required to price an edit")
+    db = SessionLocal()
+    try:
+        source, path = _source_video(db, req.source_video_id, user)
+        seconds = await _source_seconds(source, path)
+    finally:
+        db.close()
+    constraints = await get_model_constraints(req.model)
+    params, _ = edit_parameters(req.model, constraints, req.model_dump(), seconds)
+    payload = validate_payload_params({
+        **params, "input_references": [{"type": "video_url"}] + [{"type": "image_url"}] * max(0, req.reference_image_count),
+    }, constraints)
+    result = video_cost_ceiling(
+        constraints.get("pricing_skus"), payload,
+        supported_durations=constraints.get("supported_durations"), source_duration=seconds,
+    )
+    return {**result, "model": req.model, "duration": payload.get("duration") or seconds, "currency": "USD"}
+
+
+def _source_video(db, media_id: str, user) -> tuple:
+    source = db.query(StudioMedia).filter(
+        StudioMedia.id == media_id,
+        StudioMedia.is_active == True,
+    ).first()
+    if not source or (source.owner and source.owner != user):
+        raise HTTPException(404, "Source video not found")
+    if source.media_type != "video":
+        raise HTTPException(400, "Source media is not a video")
+    if source.job_status != "completed":
+        raise HTTPException(400, "Source video is not yet ready (still generating)")
+    path = os.path.join(STUDIO_MEDIA_DIR, source.filename)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "Source video file not found on disk")
+    return source, path
+
+
+async def _source_seconds(source: StudioMedia, path: str) -> Optional[float]:
+    if source.duration:
+        return source.duration
+    return (await get_video_info(path)).get("duration") if is_ffmpeg_available() else None
 
 
 async def _estimate(req: CostEstimateRequest) -> Dict[str, Any]:
@@ -2525,20 +2584,7 @@ async def _edit_video(user, req: VideoEditRequest):
     db = SessionLocal()
     try:
         # 1. Load source video
-        source = db.query(StudioMedia).filter(
-            StudioMedia.id == req.source_video_id,
-            StudioMedia.is_active == True,
-        ).first()
-        if not source or (source.owner and source.owner != user):
-            raise HTTPException(404, "Source video not found")
-        if source.media_type != "video":
-            raise HTTPException(400, "Source media is not a video")
-        if source.job_status != "completed":
-            raise HTTPException(400, "Source video is not yet ready (still generating)")
-
-        source_path = os.path.join(STUDIO_MEDIA_DIR, source.filename)
-        if not os.path.isfile(source_path):
-            raise HTTPException(404, "Source video file not found on disk")
+        source, source_path = _source_video(db, req.source_video_id, user)
 
         # 2. Resolve model & constraints
         api_key = get_openrouter_api_key(db)
@@ -2563,6 +2609,8 @@ async def _edit_video(user, req: VideoEditRequest):
                 f"Model '{target_model}' does not support video editing. "
                 "Use a video editing model like 'runway/aleph-2'.",
             )
+        source_seconds = await _source_seconds(source, source_path)
+        edit_params, ignored = edit_parameters(target_model, constraints, req.model_dump(), source_seconds)
 
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -2589,16 +2637,21 @@ async def _edit_video(user, req: VideoEditRequest):
             )
 
         # 3. Build payload — upload source video to S3 and generate Presigned URL
+        # The link has to last until the provider starts on the job.
         s3_object_name = f"studio_export_{os.path.basename(source_path)}"
-        video_url = await upload_video_and_get_presigned_url(source_path, s3_object_name)
+        if needs_conversion(target_model):
+            video_url = await _upload_converted(source_path, s3_object_name)
+        else:
+            video_url = await upload_video_and_get_presigned_url(source_path, s3_object_name, 1800)
 
         payload: Dict[str, Any] = {
             "model": target_model,
             "prompt": prompt,
-            "input_video": {
-                "type": "video_url",
-                "video_url": {"url": video_url},
-            },
+            # Models that know the task take the source from input_references;
+            # the older ones got it here as well.
+            **({} if "task" in edit_params else {
+                "input_video": {"type": "video_url", "video_url": {"url": video_url}},
+            }),
             "input_references": [
                 {
                     "type": "video_url",
@@ -2606,11 +2659,10 @@ async def _edit_video(user, req: VideoEditRequest):
                 }
             ] + refs,
         }
-        if req.aspect_ratio:
-            payload["aspect_ratio"] = req.aspect_ratio
+        payload.update(edit_params)
 
         payload = validate_payload_params(payload, constraints)
-        await _approve_video_cost(payload, constraints, source.duration)
+        await _approve_video_cost(payload, constraints, source_seconds)
 
         # 4. Send to OpenRouter
         async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
@@ -2662,7 +2714,7 @@ async def _edit_video(user, req: VideoEditRequest):
             stamp(new_media)
             db.add(new_media)
             db.commit()
-            return _media_to_dict(new_media)
+            return {**_media_to_dict(new_media), "ignored_parameters": ignored}
     except HTTPException:
         raise
     except Exception as e:
@@ -2670,6 +2722,23 @@ async def _edit_video(user, req: VideoEditRequest):
         raise HTTPException(500, str(e))
     finally:
         db.close()
+
+
+async def _upload_converted(source_path: str, object_name: str) -> str:
+    """Upload a copy of the video in the format the model insists on."""
+    import tempfile
+    from routes.studio.studio_ffmpeg import _run_ffmpeg
+
+    if not is_ffmpeg_available():
+        raise StudioError(503, "FFmpeg is not installed on the server; this model needs a converted video.", "not_configured")
+    command = conversion_command(await get_video_info(source_path), source_path, "")
+    with tempfile.TemporaryDirectory(prefix="studio_edit_") as folder:
+        converted = os.path.join(folder, "source.mp4")
+        code, log = await _run_ffmpeg([*command[:-1], converted], timeout=600)
+        if code != 0:
+            logger.warning("Converting %s for editing failed: %s", source_path, log[-2000:])
+            raise StudioError(422, "The source video could not be converted for this model.", "invalid_request")
+        return await upload_video_and_get_presigned_url(converted, f"{os.path.splitext(object_name)[0]}_24fps.mp4", 1800)
 
 
 # ---------------------------------------------------------------------------
