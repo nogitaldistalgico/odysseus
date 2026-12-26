@@ -796,6 +796,21 @@ def require_email_send(request: Request, account_id: str | None = Query(None)) -
     return _require_email_scope(request, "email:send", account_id=account_id)
 
 
+def require_email_approval(request: Request) -> str:
+    """Who may release a draft the agent staged for confirmation (fork).
+
+    A browser session, or a bearer token carrying both agent:privileged (the
+    owner's own interactive client, where a person answers approval prompts)
+    and email:send. A token with email:send alone stays refused: it may
+    belong to the very integration whose mail is waiting for a person.
+    """
+    from src.auth_helpers import is_delegated_agent_credential, is_delegated_credential
+
+    if is_delegated_credential(request) and not is_delegated_agent_credential(request):
+        return _require_email_scope(request, "email:send")
+    return require_email_browser_session(request)
+
+
 def _assert_owns_account(account_id: str, owner: str) -> None:
     """Reject requests that name an `account_id` belonging to another user.
     Previously the account lookup in `_get_email_config` filtered only on

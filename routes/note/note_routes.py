@@ -65,7 +65,7 @@ from core.notes_markdown import (
     toggle_task,
 )
 from core.middleware import INTERNAL_TOOL_USER
-from src.auth_helpers import require_privilege, require_user_api_aware
+from src.auth_helpers import is_delegated_credential, require_privilege, require_user_api_aware
 from src.constants import (
     DATA_DIR,
     NOTE_MEDIA_ATTACHMENT_TYPES,
@@ -1155,7 +1155,8 @@ def setup_note_routes(task_scheduler=None, upload_handler=None):
         # version, so it gets the 409 the client handles.
         for _attempt in range(NOTE_WRITE_ATTEMPTS):
             try:
-                return _update_note_once(user, note_id, body, _request_stamps(request, user))
+                return _update_note_once(user, note_id, body, _request_stamps(request, user),
+                                         token_required=not is_delegated_credential(request))
             except NotePermissionRevoked as exc:
                 raise HTTPException(exc.status_code, exc.message)
             except NoteChanged:
@@ -1183,7 +1184,10 @@ def setup_note_routes(task_scheduler=None, upload_handler=None):
         return guard_note_body(db, note, expected, user=user)
 
     def _update_note_once(user: Optional[str], note_id: str, body: NoteUpdate,
-                          stamps: Optional[dict] = None) -> Dict[str, Any]:
+                          stamps: Optional[dict] = None, token_required: bool = True) -> Dict[str, Any]:
+        # Fork: ``token_required`` is False for bearer API tokens. The iOS
+        # client predates the concurrency tokens; the version history keeps
+        # whatever such a write replaces. A token that is sent is still checked.
         db = SessionLocal()
         leases = contextlib.ExitStack()
         try:
@@ -1204,7 +1208,8 @@ def setup_note_routes(task_scheduler=None, upload_handler=None):
                     raise HTTPException(403, f"Only the note's owner can change: {', '.join(blocked)}")
             body_write = bool(supplied & {"content", "items", "image_url"})
             guarded = body_write or body.note_type is not None or body.body_revision is not None
-            if _stale_body_token(note, body.base_updated_at, body.body_revision, body_write or body.note_type is not None):
+            if _stale_body_token(note, body.base_updated_at, body.body_revision,
+                                 token_required and (body_write or body.note_type is not None)):
                 raise _note_conflict(db, note, user)
             expected_body = body_snapshot(note)
 
@@ -1461,8 +1466,10 @@ def setup_note_routes(task_scheduler=None, upload_handler=None):
                 return _load_note(db, note_id, user, "write")[0]
 
             def flip(note):
+                # Fork: optional for bearer API tokens, see _update_note_once.
                 if _stale_body_token(note, body.base_updated_at if body else None,
-                                     body.body_revision if body else None, True):
+                                     body.body_revision if body else None,
+                                     not is_delegated_credential(request)):
                     raise _note_conflict(db, note, user)
                 before = snapshot(note)
                 _fold_legacy_columns(note)

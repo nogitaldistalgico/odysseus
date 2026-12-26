@@ -54,7 +54,7 @@ from src.upload_limits import read_upload_limited, EMAIL_COMPOSE_UPLOAD_MAX_BYTE
 from .email_helpers import (
     _strip_think, _extract_reply, _apply_email_style_mechanics, require_owner, require_user,
     require_email_browser_session, require_email_browser_session_owner,
-    require_email_read, require_email_draft, require_email_send,
+    require_email_read, require_email_draft, require_email_send, require_email_approval,
     _assert_owns_account,
     _account_visible_to_owner,
     _q, _confine_compose_upload_path, _attach_compose_uploads, _cleanup_compose_uploads,
@@ -6024,10 +6024,13 @@ def setup_email_routes():
             return {"pending": [], "error": "Mail operation failed"}
 
     @router.post("/pending/{sid}/approve")
-    async def approve_agent_draft(sid: str, owner: str = Depends(require_email_browser_session)):
+    async def approve_agent_draft(sid: str, owner: str = Depends(require_email_approval)):
         """Approve a draft staged by the agent: flip status → pending and
         backdate send_at so the scheduled-send poller picks it up
-        immediately."""
+        immediately.
+
+        Fork: the owner's interactive client may approve too, see
+        require_email_approval."""
         import sqlite3
         try:
             conn = sqlite3.connect(SCHEDULED_DB)

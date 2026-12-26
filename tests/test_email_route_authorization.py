@@ -67,7 +67,7 @@ EXPECTED_EMAIL_ROUTE_DEPS = {
     ("GET", "/api/email/scheduled"): email_helpers.require_email_read,
     ("DELETE", "/api/email/scheduled/{sid}"): email_helpers.require_email_send,
     ("GET", "/api/email/pending"): email_helpers.require_email_read,
-    ("POST", "/api/email/pending/{sid}/approve"): email_helpers.require_email_browser_session,
+    ("POST", "/api/email/pending/{sid}/approve"): email_helpers.require_email_approval,  # Fork
     ("DELETE", "/api/email/pending/{sid}"): email_helpers.require_email_draft,
     ("GET", "/api/email/resolve-contact"): email_helpers.require_email_read,
     ("POST", "/api/email/send"): email_helpers.require_email_send,
