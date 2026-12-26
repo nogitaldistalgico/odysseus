@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote, urlparse
 from uuid import uuid4
-from sqlalchemy import DDL, event, create_engine, Column, String, Text, Boolean, DateTime, Integer, Float, ForeignKey, JSON, Index, func, inspect, text
+from sqlalchemy import DDL, event, create_engine, Column, String, Text, Boolean, DateTime, Integer, Float, ForeignKey, JSON, Index, UniqueConstraint, func, inspect, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.types import TypeDecorator
 from sqlalchemy.ext.declarative import declarative_base, declared_attr
@@ -592,6 +592,14 @@ class StudioMedia(TimestampMixin, Base):
     # Poster frame for videos, so a library scroll doesn't pull full videos.
     thumbnail  = Column(String, nullable=True)
 
+    # Paid orders (fork, routes/studio/studio_requests.py).
+    client_request_id  = Column(String, nullable=True)
+    error_code         = Column(String, nullable=True)   # why it failed, machine-readable
+    cost_usd           = Column(Float, nullable=True)    # only what a provider reported
+    cost_basis         = Column(String, nullable=True)
+    estimated_cost_usd = Column(Float, nullable=True)
+    source_media_ids   = Column(Text, nullable=True)     # JSON list: every Studio item used as a source
+
     __table_args__ = (
         Index('ix_studio_media_active', 'is_active', 'created_at'),
         Index('ix_studio_media_owner', 'owner'),
@@ -601,6 +609,28 @@ class StudioMedia(TimestampMixin, Base):
         # The pending-job finaliser scans on job_status.
         Index('ix_studio_media_job_status', 'job_status'),
     )
+
+class StudioRequest(TimestampMixin, Base):
+    """One paid Studio order under the id its client chose (fork).
+
+    Kept after the media is deleted: a forgotten id would let the same order
+    be paid for twice."""
+    __tablename__ = "studio_requests"
+
+    id                = Column(Integer, primary_key=True, autoincrement=True)
+    owner             = Column(String, nullable=False, default="")  # "" without accounts: NULLs never collide
+    client_request_id = Column(String, nullable=False)
+    operation         = Column(String, nullable=False)
+    fingerprint       = Column(String, nullable=False)
+    media_id          = Column(String, nullable=True)
+    status_code       = Column(Integer, nullable=True)
+    error             = Column(Text, nullable=True)
+    error_code        = Column(String, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("owner", "client_request_id", name="uq_studio_requests_owner_id"),
+    )
+
 
 class StudioCharacter(TimestampMixin, Base):
     """Stores consistent characters for Media Studio generation."""
@@ -3139,6 +3169,12 @@ def _migrate_add_studio_media_columns():
             ("error", "TEXT"),
             ("seed", "INTEGER"),
             ("thumbnail", "VARCHAR"),
+            ("client_request_id", "VARCHAR"),
+            ("error_code", "VARCHAR"),
+            ("cost_usd", "FLOAT"),
+            ("cost_basis", "VARCHAR"),
+            ("estimated_cost_usd", "FLOAT"),
+            ("source_media_ids", "TEXT"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE studio_media ADD COLUMN {name} {ddl}")

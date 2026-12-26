@@ -62,6 +62,22 @@ Modelle können interaktive Widgets als ```` ```widget ````-Fence ausgeben. Gere
 
 Lokale Bild- und Video-Endpunkte (ModelEndpoint `model_type` „image“) erscheinen als `local/<endpoint_id>/<model>`. Die Fähigkeiten kommen von `GET /models` bzw. `/videos/models` des Endpunkts. Lokale Fotos laufen als Hintergrund-Jobs (`job_status` „pending“, Abfrage über `/api/studio/jobs/{id}`), Videos über `<base>/videos`. Code: `routes/studio/studio_routes.py`, `routes/studio/studio_helpers.py`.
 
+## Media Studio: Auftragskennung, Bild-Jobs und Kosten
+
+Alle Felder sind freiwillig. Ohne sie antworten die Routen wie zuvor. Code: `routes/studio/studio_requests.py`, Tabelle `studio_requests`.
+
+- **`client_request_id`** (8 bis 100 Zeichen `[A-Za-z0-9_-]`) bei `generate/photo`, `generate/video`, `extend-video` und `edit-video`: Der Auftrag wird gespeichert, bevor die Anfrage an den Anbieter geht, und läuft weiter, wenn der Client die Verbindung verliert. Jede Wiederholung liefert denselben Auftrag (Header `X-Studio-Replayed: 1`) und kostet nichts. Anderer Inhalt unter derselben Kennung ergibt 409. Kennungen gelten je Besitzer und bleiben erhalten, auch wenn das Medium gelöscht ist.
+- **`GET /api/studio/requests/{client_request_id}`**: Stand eines Auftrags. 404 heißt, er kam nie an. Dann mit derselben Kennung erneut senden.
+- **`outcome`** (`ok`, `rejected`, `blocked`, `unknown`, `null` solange er läuft), **`error_code`** und **`retryable`** an Aufträgen und Medien. Bei `unknown` wurde die Anfrage abgeschickt und möglicherweise berechnet. Der Server wiederholt nie selbst.
+- **`wait: false`** bei `generate/photo`: sofortige Antwort mit `job_status` „pending“, Abfrage über `/api/studio/jobs/{id}`.
+- **`max_cost_usd`**: Liegt die Schätzung darüber oder ist sie unbekannt, kommt 422, bevor etwas gesendet wird.
+- **`estimate-cost`** schätzt auch Bilder, mit den Preisen aus `/api/v1/images/models/{id}/endpoints`. Lässt der veröffentlichte Preis etwas offen, ist `usd` `null`, `basis` nennt den Grund und `usd_range` die Spanne. `cost_usd` am Medium steht nur dort, wenn der Anbieter die Kosten gemeldet hat.
+- **`resolution`, `aspect_ratio`, `background`, `quality`, `output_format`** gehen bei OpenRouter-Bildern nur raus, wenn der Client sie ausdrücklich schickt und das Modell sie führt. Der Rest steht in `ignored_parameters`. `reference_quality: "original"` schickt Vorlagen unverkleinert.
+- `source_media_id` und `source_media_ids` nennen auch bei Bildern die verwendeten Studio-Medien.
+- API-Tokens brauchen für alle Studio-Routen das Recht `chat`.
+
+Tests: `tests/test_studio_paid_requests.py`.
+
 ## Media Studio: Referenzbilder
 
 - Als Vorlage gelten eigene Studio-Medien und Uploads aus dem Upload-Index. Angemeldete Nutzer bekommen nur ihre eigenen Uploads, ohne Administrator-Ausnahme. Ohne Benutzernamen (Einzelnutzer-Betrieb) gibt es keine Besitzerprüfung. Code: `_resolve_media_path` in `routes/studio/studio_routes.py`.

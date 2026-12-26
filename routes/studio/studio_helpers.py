@@ -1,12 +1,14 @@
 """studio_helpers.py — extracted helpers, models, and utilities for Studio."""
 
+import json
 import logging
 from typing import Dict, Any, Optional
 from pydantic import BaseModel
 
 from core.database import StudioMedia, ModelEndpoint
-from src.auth_helpers import _auth_disabled, require_user
+from src.auth_helpers import _auth_disabled, require_api_token_scope, require_user
 from src.settings import get_user_setting, load_settings
+from routes.studio.studio_requests import media_outcome
 from fastapi import Request, HTTPException
 
 logger = logging.getLogger(__name__)
@@ -14,10 +16,7 @@ logger = logging.getLogger(__name__)
 def require_studio_privilege(request: Request) -> str:
     """Allow both browser sessions and API tokens, but enforce privilege."""
     if getattr(request.state, "api_token", False):
-        owner = getattr(request.state, "api_token_owner", None)
-        if not owner:
-            raise HTTPException(403, "API token has no owner")
-        user = owner
+        user = require_api_token_scope(request, "chat")
     else:
         user = require_user(request)
 
@@ -50,6 +49,14 @@ def _owner_filter(q, user, model_cls=StudioMedia):
         return q
     return q.filter(False)
 
+def _source_ids(media: StudioMedia) -> Optional[list]:
+    try:
+        ids = json.loads(media.source_media_ids) if media.source_media_ids else None
+    except ValueError:
+        return None
+    return ids if isinstance(ids, list) else None
+
+
 def _media_to_dict(media: StudioMedia) -> Dict[str, Any]:
     return {
         "id": media.id,
@@ -75,6 +82,12 @@ def _media_to_dict(media: StudioMedia) -> Dict[str, Any]:
         "thumbnail_url": (
             f"/api/studio/thumbnail/{media.thumbnail}" if media.thumbnail else None
         ),
+        "client_request_id": media.client_request_id,
+        **media_outcome(media),
+        "cost_usd": media.cost_usd,
+        "cost_basis": media.cost_basis,
+        "estimated_cost_usd": media.estimated_cost_usd,
+        "source_media_ids": _source_ids(media),
         "created_at": media.created_at.isoformat() if media.created_at else None,
         "updated_at": media.updated_at.isoformat() if media.updated_at else None,
     }

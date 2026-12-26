@@ -1,0 +1,423 @@
+"""Paid Studio orders: client_request_id, background photos, image prices.
+
+A client that loses the connection must be able to ask again without paying
+again, and must learn whether asking for a new one is safe. Every provider call
+is faked and counted; the handlers run against a file-backed SQLite database.
+"""
+import asyncio
+import base64
+import json
+import sqlite3
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from fastapi import HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+import core.database as database
+import routes.studio.studio_helpers as sh
+import routes.studio.studio_requests as rq
+import routes.studio.studio_routes as sr
+from core.database import Base, ModelEndpoint, StudioCharacter, StudioMedia, StudioRequest
+from routes.studio.studio_pricing import estimate_image_cost
+
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+MODEL = "acme/painter"
+RID = "order-0001"
+PRICES = [{"pricing": [
+    {"billable": "output_image", "unit": "image", "cost_usd": 0.03, "variant": "1k"},
+    {"billable": "output_image", "unit": "image", "cost_usd": 0.075, "variant": "2k"},
+    {"billable": "input_image", "unit": "image", "cost_usd": 0.003},
+]}]
+
+
+class Provider:
+    """OpenRouter as far as the Studio sees it."""
+
+    def __init__(self):
+        self.posts = []
+        self.answer = (200, {"data": [{"b64_json": base64.b64encode(PNG).decode()}]})
+        self.gate = None
+
+    def client(self):
+        provider = self
+
+        class Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def post(self, url, json=None, headers=None):
+                provider.posts.append((url, json))
+                if provider.gate is not None:
+                    await provider.gate.wait()
+                if isinstance(provider.answer, Exception):
+                    raise provider.answer
+                status, body = provider.answer
+                return SimpleNamespace(status_code=status, text=str(body), json=lambda: body)
+
+        return Client
+
+
+@pytest.fixture
+def studio(monkeypatch, tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path}/studio.db")
+    Base.metadata.create_all(bind=engine, tables=[
+        ModelEndpoint.__table__, StudioMedia.__table__, StudioCharacter.__table__, StudioRequest.__table__,
+    ])
+    Session = sessionmaker(bind=engine)
+    provider = Provider()
+    media = tmp_path / "media"
+    media.mkdir()
+
+    async def models():
+        return {"photo": [{
+            "id": MODEL, "pricing": {}, "supported_parameters": {
+                "resolution": {"type": "enum", "values": ["1K", "2K"]},
+                "aspect_ratio": {"type": "enum", "values": ["1:1", "16:9"]},
+            },
+        }], "video": []}
+
+    async def endpoints(model_id):
+        return PRICES
+
+    async def constraints(model_id):
+        return {}
+
+    monkeypatch.setattr(sr, "SessionLocal", Session)
+    monkeypatch.setattr(sr, "STUDIO_MEDIA_DIR", str(media))
+    monkeypatch.setattr(sr, "_local_photo_jobs", {})
+    monkeypatch.setattr(sr, "_openrouter_studio_models", models)
+    monkeypatch.setattr(sr, "_openrouter_image_endpoints", endpoints)
+    monkeypatch.setattr(sr, "get_model_constraints", constraints)
+    monkeypatch.setattr(sr, "get_openrouter_api_key", lambda db: "sk-test")
+    monkeypatch.setattr(sr, "load_settings", lambda: {})
+    monkeypatch.setattr(sr, "get_user_setting", lambda key, user, default=None: default)
+    monkeypatch.setattr(rq, "_running", {})
+    monkeypatch.setattr(httpx, "AsyncClient", provider.client())
+    return SimpleNamespace(provider=provider, session=Session)
+
+
+def _request(user="alice"):
+    return SimpleNamespace(state=SimpleNamespace(current_user=user), app=SimpleNamespace(state=SimpleNamespace()))
+
+
+def _photo(**fields):
+    return sr.PhotoGenRequest(**{"prompt": "a boat", "model": MODEL, **fields})
+
+
+def _body(response):
+    return response if isinstance(response, dict) else json.loads(response.body)
+
+
+async def _order(user="alice", **fields):
+    return await sr.generate_photo(_request(user), _photo(**fields))
+
+
+# --- one order per id ------------------------------------------------------
+
+async def test_the_same_id_is_paid_once(studio):
+    first = _body(await _order(client_request_id=RID))
+    again = await _order(client_request_id=RID)
+    assert len(studio.provider.posts) == 1
+    assert again.headers["X-Studio-Replayed"] == "1"
+    assert _body(again)["id"] == first["id"]
+    assert first["client_request_id"] == RID and first["outcome"] == "ok"
+
+
+async def test_two_simultaneous_requests_are_one_order(studio):
+    studio.provider.gate = asyncio.Event()
+    orders = [asyncio.create_task(_order(client_request_id=RID)) for _ in range(5)]
+    await asyncio.sleep(0.05)
+    studio.provider.gate.set()
+    ids = {_body(r)["id"] for r in await asyncio.gather(*orders)}
+    assert len(studio.provider.posts) == 1 and len(ids) == 1
+
+
+async def test_a_client_that_hangs_up_does_not_stop_the_order(studio):
+    studio.provider.gate = asyncio.Event()
+    call = asyncio.create_task(_order(client_request_id=RID))
+    await asyncio.sleep(0.05)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    studio.provider.gate.set()
+    assert _body(await _order(client_request_id=RID))["job_status"] == "completed"
+    assert len(studio.provider.posts) == 1
+
+
+async def test_an_id_belongs_to_its_owner(studio):
+    await _order(client_request_id=RID)
+    await _order(user="bob", client_request_id=RID)
+    assert len(studio.provider.posts) == 2
+    with pytest.raises(HTTPException) as exc:
+        sr.get_studio_request(_request("carol"), RID)
+    assert exc.value.status_code == 404
+
+
+async def test_the_id_survives_deleting_the_media(studio):
+    media = _body(await _order(client_request_id=RID))
+    await sr.delete_studio_media(_request(), media["id"])
+    assert _body(await _order(client_request_id=RID))["id"] == media["id"]
+    assert len(studio.provider.posts) == 1
+
+
+async def test_a_different_order_under_a_used_id_is_a_conflict(studio):
+    await _order(client_request_id=RID)
+    clash = await _order(client_request_id=RID, prompt="a car")
+    assert clash.status_code == 409 and _body(clash)["error_code"] == "request_id_conflict"
+    assert len(studio.provider.posts) == 1
+
+
+async def test_only_what_the_client_sent_is_compared(studio):
+    await _order(client_request_id=RID)
+    # Neither how to wait nor the cap changes what was ordered.
+    again = await _order(client_request_id=RID, wait=False, max_cost_usd=5)
+    assert again.headers["X-Studio-Replayed"] == "1"
+    # Spelling out a default is a different request on the wire.
+    assert (await _order(client_request_id=RID, aspect_ratio="16:9")).status_code == 409
+
+
+# --- failures say what to do next ------------------------------------------
+
+@pytest.mark.parametrize(("answer", "code", "outcome", "retryable"), [
+    ((429, "slow down"), "rate_limited", "rejected", True),
+    ((503, "busy"), "provider_unavailable", "rejected", True),
+    ((402, "no credits"), "insufficient_credits", "rejected", False),
+    ((401, "bad key"), "auth_failed", "rejected", False),
+    ((403, "flagged"), "content_blocked", "blocked", False),
+    ((400, "bad"), "invalid_request", "rejected", False),
+    ((500, "oops"), "provider_error", "unknown", False),
+    ((200, {"data": [{}]}), "provider_error", "unknown", False),
+    (httpx.ConnectError("refused"), "provider_unavailable", "rejected", True),
+    (httpx.ReadTimeout("late"), "timeout", "unknown", False),
+    (httpx.RemoteProtocolError("cut"), "provider_error", "unknown", False),
+])
+async def test_failures_are_classified_and_never_resent(studio, answer, code, outcome, retryable):
+    studio.provider.answer = answer
+    failed = await _order(client_request_id=RID)
+    again = await _order(client_request_id=RID)
+    assert failed.status_code == again.status_code >= 400
+    for body in (_body(failed), _body(again), sr.get_studio_request(_request(), RID)):
+        assert (body["error_code"], body["outcome"], body["retryable"]) == (code, outcome, retryable)
+    assert len(studio.provider.posts) == 1
+
+
+async def test_an_order_cut_off_by_a_restart_is_unknown_not_repeated(studio):
+    studio.provider.gate = asyncio.Event()
+    call = asyncio.create_task(_order(client_request_id=RID))
+    await asyncio.sleep(0.05)
+    assert sr.get_studio_request(_request(), RID)["outcome"] is None
+    rq._running.clear()  # the process is gone
+    status = sr.get_studio_request(_request(), RID)
+    assert (status["job_status"], status["outcome"], status["error_code"]) == ("failed", "unknown", "interrupted")
+    assert (await _order(client_request_id=RID)).status_code == 502
+    assert len(studio.provider.posts) == 1
+    # The provider answers after all: unknown becomes ok.
+    studio.provider.gate.set()
+    await call
+    assert sr.get_studio_request(_request(), RID)["outcome"] == "ok"
+
+
+def test_an_unknown_id_is_not_found(studio):
+    with pytest.raises(HTTPException) as exc:
+        sr.get_studio_request(_request(), "never-sent-1")
+    assert exc.value.status_code == 404
+
+
+@pytest.mark.parametrize("bad", ["short", "has space 1", "x" * 101, "../../etc"])
+def test_malformed_ids_are_refused(bad):
+    with pytest.raises(ValueError):
+        _photo(client_request_id=bad)
+
+
+async def test_requests_without_the_new_fields_behave_as_before(studio):
+    first, second = await _order(), await _order()
+    assert isinstance(first, dict) and first["id"] != second["id"]
+    assert len(studio.provider.posts) == 2
+    studio.provider.answer = (429, "slow down")
+    with pytest.raises(HTTPException) as exc:
+        await _order()
+    assert exc.value.status_code == 500 and exc.value.detail == "OpenRouter API error: 429 slow down"
+
+
+async def test_videos_get_the_same_protection(studio):
+    studio.provider.answer = (202, {"id": "gen-1", "polling_url": "https://openrouter.ai/api/v1/videos/gen-1"})
+    order = dict(prompt="waves", model="acme/film", client_request_id=RID)
+    first = _body(await sr.generate_video(_request(), sr.VideoGenRequest(**order)))
+    again = _body(await sr.generate_video(_request(), sr.VideoGenRequest(**order)))
+    assert first["id"] == again["id"] and len(studio.provider.posts) == 1
+    assert first["job_status"] == "pending" and first["outcome"] is None
+    # The provider has a job number, so a restart does not make it unknown.
+    rq._running.clear()
+    assert sr.get_studio_request(_request(), RID)["job_status"] == "pending"
+
+
+# --- photos as jobs --------------------------------------------------------
+
+async def test_wait_false_answers_at_once_and_finishes_later(studio):
+    studio.provider.gate = asyncio.Event()
+    started = _body(await _order(client_request_id=RID, wait=False))
+    assert started["job_status"] == "pending" and started["id"].startswith("st_")
+    studio.provider.gate.set()
+    await sr._local_photo_jobs[started["id"]][0]
+    done = await sr.check_video_job(_request(), started["id"])
+    assert (done["job_status"], done["outcome"], done["width"], done["height"]) == ("completed", "ok", 1, 1)
+    assert len(studio.provider.posts) == 1
+
+
+async def test_a_failed_photo_job_reports_why(studio):
+    studio.provider.answer = (402, "no credits")
+    started = _body(await _order(client_request_id=RID, wait=False))
+    await asyncio.gather(*[job[0] for job in sr._local_photo_jobs.values()])
+    status = sr.get_studio_request(_request(), RID)
+    assert (status["job_status"], status["error_code"], status["retryable"]) == ("failed", "insufficient_credits", False)
+    assert status["media"]["id"] == started["id"]
+
+
+async def test_a_photo_job_lost_to_a_restart_may_have_been_billed(studio):
+    studio.provider.gate = asyncio.Event()
+    started = _body(await _order(wait=False))
+    task = sr._local_photo_jobs.pop(started["id"])[0]
+    lost = await sr.check_video_job(_request(), started["id"])
+    task.cancel()
+    assert (lost["job_status"], lost["outcome"], lost["retryable"]) == ("failed", "unknown", False)
+
+
+# --- cost ------------------------------------------------------------------
+
+async def test_the_cap_is_checked_before_anything_is_sent(studio):
+    over = await _order(client_request_id=RID, resolution="2K", max_cost_usd=0.05)
+    assert over.status_code == 422 and _body(over)["error_code"] == "cost_limit"
+    assert studio.provider.posts == []
+    # Nothing was sent, so the id is still free.
+    assert _body(await _order(client_request_id=RID, resolution="2K", max_cost_usd=0.10))["estimated_cost_usd"] == 0.075
+
+
+async def test_an_unknown_price_does_not_pass_a_cap(studio):
+    assert (await _order(size="1000x1000", max_cost_usd=100)).status_code == 422
+    assert studio.provider.posts == []
+
+
+@pytest.mark.parametrize(("usage", "cost", "basis"), [({"cost": 0.031}, 0.031, "provider"), ({}, None, None)])
+async def test_cost_is_only_what_the_provider_reports(studio, usage, cost, basis):
+    studio.provider.answer = (200, {**studio.provider.answer[1], "usage": usage})
+    media = await _order()
+    assert (media["cost_usd"], media["cost_basis"]) == (cost, basis)
+
+
+def _image(price, variant=None, unit="image", billable="output_image"):
+    entry = {"billable": billable, "unit": unit, "cost_usd": price}
+    return {**entry, "variant": variant} if variant else entry
+
+
+NANO = "google/gemini-nano-banana-3"
+
+
+@pytest.mark.parametrize(("pricing", "args", "usd"), [
+    # Real shapes from GET /api/v1/images/models/{id}/endpoints, 2026-12-26.
+    ([_image(0.04)], {}, 0.04),
+    ([_image(0.04)], {"resolution": "4K"}, 0.04),
+    ([_image(0.04)], {"output_count": 3}, 0.12),
+    ([_image(0.03, "1k"), _image(0.075, "2k")], {"resolution": "2K"}, 0.075),
+    ([_image(0.03, "1k"), _image(0.075, "2k")], {}, None),
+    ([_image(0.046, "1k"), _image(0.046, "2k")], {}, 0.046),
+    ([_image(0.03), _image(0.06, "2k")], {}, 0.03),
+    ([_image(0.03), _image(0.06, "2k")], {"resolution": "2K"}, 0.06),
+    ([_image(0.03), _image(0.06, "2k")], {"resolution": "4K"}, None),
+    ([_image(0.01, "low_1k"), _image(0.02, "high_1k")], {"resolution": "1K"}, None),
+    ([_image(0.01, "low_1k"), _image(0.02, "high_1k")], {"resolution": "1K", "quality": "high"}, 0.02),
+    ([_image(0.02), _image(0.035, "high_resolution")], {}, 0.02),
+    ([_image(0.02), _image(0.035, "high_resolution")], {"resolution": "2K"}, None),
+    ([_image(0.03), _image(0.003, billable="input_image")], {"reference_image_count": 2}, 0.036),
+    ([_image(0.1), _image(0.005, unit="request", billable="input_reference")], {"reference_image_count": 3}, 0.105),
+    ([_image(0.03, unit="megapixel")], {}, None),
+    ([_image(3e-05, unit="token")], {}, None),
+    ([], {}, None),
+])
+def test_image_prices(pricing, args, usd):
+    result = estimate_image_cost([{"pricing": pricing}], model="acme/painter", **args)
+    assert result["usd"] == (None if usd is None else pytest.approx(usd)) and result["basis"]
+
+
+@pytest.mark.parametrize(("args", "usd"), [
+    ({}, 0.0336), ({"resolution": "2K"}, 0.0504), ({"resolution": "4K"}, 0.1134), ({"resolution": "8K"}, 0.3402),
+    ({"reference_image_count": 2, "prompt_token_usd": "0.0000015"}, 0.037),
+    ({"reference_image_count": 2}, None),
+])
+def test_nano_banana_is_priced_from_documented_token_counts(args, usd):
+    pricing = [_image(3e-05, unit="token")]
+    result = estimate_image_cost([{"pricing": pricing}, {"pricing": pricing}], model=NANO, **args)
+    assert result["usd"] == (None if usd is None else pytest.approx(usd, abs=1e-4))
+
+
+def test_an_open_price_names_the_published_span():
+    result = estimate_image_cost([{"pricing": [_image(0.03, "1k"), _image(0.075, "2k")]}], model=MODEL)
+    assert result["usd"] is None and result["usd_range"] == [0.03, 0.075]
+
+
+# --- what reaches the provider ---------------------------------------------
+
+@pytest.mark.parametrize(("fields", "sent", "ignored"), [
+    ({}, {}, []),
+    ({"aspect_ratio": "1:1", "resolution": "2K"}, {"aspect_ratio": "1:1", "resolution": "2K"}, []),
+    ({"resolution": "8K", "background": "transparent"}, {}, ["resolution", "background"]),
+    ({"size": "1024x1024", "aspect_ratio": "1:1"}, {"size": "1024x1024"}, ["aspect_ratio"]),
+])
+async def test_only_chosen_and_supported_parameters_are_sent(studio, fields, sent, ignored):
+    media = await _order(**fields)
+    payload = {k: v for k, v in studio.provider.posts[0][1].items() if k not in ("model", "prompt")}
+    assert payload == sent and media["ignored_parameters"] == ignored
+
+
+async def test_photos_remember_their_sources(studio, monkeypatch):
+    sent = []
+    monkeypatch.setattr(sr, "_get_preprocessed_base64_data_url", lambda i, c, o: sent.append(("small", i)) or "data:x")
+    monkeypatch.setattr(sr, "_get_base64_data_url", lambda i, o: sent.append(("original", i)) or "data:x")
+    first, second = await _order(), await _order()
+    refs = [{"id": first["id"]}, {"id": "an-upload"}, {"id": second["id"]}]
+    media = await _order(media_references=refs)
+    assert media["source_media_id"] == first["id"]
+    assert media["source_media_ids"] == [first["id"], second["id"]]
+    await _order(media_references=refs[:1], reference_quality="original")
+    assert [kind for kind, _ in sent] == ["small"] * 3 + ["original"]
+
+
+# --- access and migration --------------------------------------------------
+
+@pytest.mark.parametrize("call", [
+    lambda r: sh.require_studio_privilege(r),
+    lambda r: sr.studio_library(r, offset=0, limit=10),
+    lambda r: sr.get_studio_media(r, "x.png"),
+    lambda r: sr.get_studio_thumbnail(r, "x.jpg"),
+])
+def test_tokens_need_the_chat_scope(studio, call):
+    request = _request()
+    request.state = SimpleNamespace(api_token=True, api_token_owner="alice", api_token_scopes=["email:read"])
+    with pytest.raises(HTTPException) as exc:
+        call(request)
+    assert exc.value.status_code == 403
+
+
+def test_an_existing_database_gets_the_new_columns(monkeypatch, tmp_path):
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE studio_media (id VARCHAR PRIMARY KEY, owner VARCHAR, is_active BOOLEAN,"
+                   " created_at DATETIME, job_status VARCHAR)")
+        db.execute("INSERT INTO studio_media (id) VALUES ('st_old')")
+    monkeypatch.setattr(database, "DATABASE_URL", f"sqlite:///{path}")
+    for _ in range(2):
+        database._migrate_add_studio_media_columns()
+    with sqlite3.connect(path) as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(studio_media)")}
+        assert db.execute("SELECT id, cost_usd FROM studio_media").fetchall() == [("st_old", None)]
+    assert {"client_request_id", "error_code", "cost_usd", "cost_basis", "estimated_cost_usd", "source_media_ids"} <= columns

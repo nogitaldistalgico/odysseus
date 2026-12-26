@@ -182,3 +182,159 @@ def estimate_video_cost(
             basis = f"minimum charge ${floor:.2f}"
 
     return {"usd": round(total, 4), "basis": basis, "sku": used_sku}
+
+
+# ---------------------------------------------------------------------------
+# Images
+# ---------------------------------------------------------------------------
+# GET /api/v1/images/models/{id}/endpoints lists prices as
+# {"billable", "unit", "cost_usd", "variant"?}. Most models price per image,
+# often one entry per resolution and quality ("low_2k", "4k"). Token-priced
+# models need a token count, which is only documented for these:
+# https://aistudio.google.com/docs/models/gemini-nano-banana-3
+_IMAGE_TOKENS = {
+    "google/gemini-nano-banana-3": {"1k": 1120, "2k": 1680, "4k": 3780, "8k": 11340},
+}
+# Tokens one reference image costs at the default media resolution, same source.
+_REFERENCE_TOKENS = {"google/gemini-nano-banana-3": 1120}
+_DEFAULT_IMAGE_RESOLUTION = {"google/gemini-nano-banana-3": "1k"}
+_QUALITIES = {"low", "medium", "high"}
+
+
+def _split_variant(variant: Any) -> tuple:
+    """``(quality, resolution, other)`` of a variant label such as "low_2k"."""
+    quality = resolution = None
+    for part in str(variant or "").lower().split("_"):
+        if part in _QUALITIES and quality is None:
+            quality = part
+        elif part and part[0].isdigit() and resolution is None:
+            resolution = part
+        elif part:
+            return None, None, str(variant)
+    # "high" alone is a quality; "high_resolution" was caught above.
+    return quality, resolution, None
+
+
+def _unknown(basis: str, prices=()) -> Dict[str, Any]:
+    known = sorted(set(prices))
+    return {
+        "usd": None, "basis": basis, "sku": None,
+        "usd_range": [round(known[0], 4), round(known[-1], 4)] if known else None,
+    }
+
+
+def _image_unit_price(entries: list, resolution: Optional[str], quality: Optional[str]) -> tuple:
+    """``(price, variant, candidates)``; price is None when the parameters
+    leave more than one price open."""
+    parsed = [(_split_variant(e.get("variant")), _to_float(e.get("cost_usd")), e.get("variant")) for e in entries]
+    parsed = [p for p in parsed if p[1] is not None]
+    everything = [p[1] for p in parsed]
+    base = [p for p in parsed if not p[2]]
+    labelled = [p for p in parsed if p[2] and not p[0][2]]
+    opaque = [p for p in parsed if p[0][2]]
+
+    matches = [
+        p for p in labelled
+        if (resolution is None or p[0][1] in (None, resolution))
+        and (quality is None or p[0][0] in (None, quality))
+        # An entry for a quality or size nobody asked for is no match while
+        # there is a plain price for the default.
+        and not (base and ((resolution is None and p[0][1]) or (quality is None and p[0][0])))
+    ]
+    if not matches and base:
+        # The plain price is the default size. A larger one without its own
+        # entry is unknown as soon as the model prices sizes separately.
+        sized = opaque or any(p[0][1] for p in labelled)
+        if resolution in (None, "1k") or not sized:
+            matches = base
+    prices = {p[1] for p in matches}
+    if len(prices) == 1:
+        return matches[0][1], matches[0][2], everything
+    return None, None, [p[1] for p in matches] or everything
+
+
+def _estimate_image_endpoint(
+    entries: list, model: str, resolution, quality, references, outputs, prompt_token_usd,
+) -> Dict[str, Any]:
+    out = [e for e in entries if e.get("billable") == "output_image"]
+    units = {e.get("unit") for e in out if e.get("unit") != "request"}
+    if not out or not units:
+        return _unknown("no pricing published")
+
+    if units == {"image"}:
+        price, variant, candidates = _image_unit_price(
+            [e for e in out if e.get("unit") == "image"], resolution, quality)
+        if price is None:
+            return _unknown("the price depends on resolution or quality", candidates)
+        sku = variant or "image"
+        basis = f"{outputs} x ${price:.4f}/image"
+    elif units == {"token"}:
+        tokens = _IMAGE_TOKENS.get(model, {}).get(resolution or _DEFAULT_IMAGE_RESOLUTION.get(model))
+        rate = _to_float(out[0].get("cost_usd"))
+        if not tokens or rate is None:
+            return _unknown("priced per token; no token count is available up front")
+        price, sku = tokens * rate, "token"
+        basis = f"{outputs} x {tokens} tokens"
+    elif "megapixel" in units:
+        return _unknown("priced per megapixel; the rounding is not published")
+    else:
+        return _unknown("no matching price for these parameters")
+    total = price * outputs
+
+    if references > 0 and units == {"token"}:
+        tokens = _REFERENCE_TOKENS.get(model)
+        if not tokens or prompt_token_usd is None:
+            return _unknown("reference images are priced per token")
+        total += references * tokens * prompt_token_usd
+        basis += f" + {references} ref x {tokens} tokens"
+    elif references > 0:
+        for billable in ("input_image", "input_reference"):
+            inputs = [e for e in entries if e.get("billable") == billable]
+            if not inputs:
+                continue
+            unit = inputs[0].get("unit")
+            if unit == "token":
+                # Per-image token counts depend on the picture.
+                return _unknown("reference images are priced per token")
+            if unit == "request":
+                fee = _to_float(inputs[0].get("cost_usd"))
+                count = 1
+            elif unit == "image":
+                fee, _, _ = _image_unit_price(inputs, resolution, None)
+                count = references
+            else:
+                fee = None
+            if fee is None:
+                return _unknown("the price of reference images is unknown")
+            if fee:
+                total += fee * count
+                basis += f" + {count} ref x ${fee:.4f}"
+    return {"usd": round(total, 4), "basis": basis, "sku": sku}
+
+
+def estimate_image_cost(
+    endpoints: Optional[list], *, model: str, resolution: Optional[str] = None,
+    quality: Optional[str] = None, reference_image_count: int = 0, output_count: int = 1,
+    prompt_token_usd: Any = None,
+) -> Dict[str, Any]:
+    """Estimate one image request in USD from a model's published endpoints.
+
+    ``usd`` is None with a reason in ``basis`` whenever the published data
+    leaves the price open; ``usd_range`` then gives the published span.
+    """
+    resolution = str(resolution).strip().lower() if resolution else None
+    quality = str(quality).strip().lower() if quality and str(quality).lower() != "auto" else None
+    results = [
+        _estimate_image_endpoint(
+            ep.get("pricing") or [], model, resolution, quality,
+            max(0, reference_image_count), max(1, output_count), _to_float(prompt_token_usd),
+        )
+        for ep in endpoints or [] if isinstance(ep, dict)
+    ]
+    if not results:
+        return _unknown("no pricing published")
+    prices = {r["usd"] for r in results}
+    if len(prices) > 1:
+        # OpenRouter picks the provider, so the dearest one is not certain.
+        return _unknown("providers charge different prices", [p for p in prices if p is not None])
+    return results[0]
