@@ -20,6 +20,7 @@ saved catalogue without pulling in the app.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Optional
 
 # Resolution labels as they appear in SKU key suffixes.
@@ -185,6 +186,100 @@ def estimate_video_cost(
 
 
 # ---------------------------------------------------------------------------
+# The most a finished video order can cost
+# ---------------------------------------------------------------------------
+_RESOLUTION_LABEL = re.compile(r"(?:^|_)(\d+p|[248]k)(?=_|$)")
+_PER_IMAGE = {"reference_images": 1.0, "reference_input_images": 1.0, "cents_per_image_input": 0.01}
+_INPUT_VIDEO = ("input_video_seconds", "video_input_seconds")
+_OUTPUT_SECONDS = (
+    "duration_seconds", "text_to_video_duration_seconds", "image_to_video_duration_seconds",
+    "long_duration_seconds", "reference_duration_seconds", "long_reference_duration_seconds",
+    "video_output_seconds", "cents_per_second_output", "cents_per_video_output_second",
+    "cents_per_second_reference", "cents_per_second_video_continuation",
+)
+
+
+def _rates(skus: Dict[str, Any], families: tuple, resolution: Optional[str]) -> list:
+    """``(key, usd)`` of every price that can apply at *resolution*."""
+    found = []
+    for key, value in skus.items():
+        if not any(key == f or key.startswith(f + "_") for f in families):
+            continue
+        price = _to_float(value)
+        if price is not None:
+            label = _RESOLUTION_LABEL.search(key)
+            found.append((key, label.group(1) if label else None, price / 100 if key.startswith("cents_") else price))
+    if resolution:
+        exact = [f for f in found if f[1] == resolution]
+        found = exact or [f for f in found if f[1] is None]
+    return [(key, price) for key, _, price in found]
+
+
+def video_cost_ceiling(
+    pricing_skus: Optional[Dict[str, Any]], payload: Dict[str, Any], *,
+    supported_durations: Optional[list] = None, source_duration: Optional[float] = None,
+) -> Dict[str, Any]:
+    """The most one finished video payload can cost, in USD.
+
+    Where the payload leaves something to the provider (length, resolution,
+    sound), the dearest published price counts. ``usd`` is None when a price
+    family is unknown here: a cap must not rest on a guess.
+    """
+    skus = {str(k).lower(): v for k, v in (pricing_skus or {}).items()}
+
+    def unknown(basis):
+        return {"usd": None, "basis": basis, "sku": None}
+
+    if not skus:
+        return unknown("no pricing published")
+    known = _OUTPUT_SECONDS + _INPUT_VIDEO
+    for key in skus:
+        if key in _PER_IMAGE or key == "minimum_cents_per_generation":
+            continue
+        if not any(key == f or key.startswith(f + "_") for f in known):
+            return unknown("priced per video token" if key.startswith("video_tokens") else f"unknown price '{key}'")
+
+    has_video = "input_video" in payload
+    references = [r for r in payload.get("input_references") or [] if r.get("type") != "video_url"]
+    images = len(references) + len(payload.get("frame_images") or [])
+    resolution = str(payload.get("resolution") or "").strip().lower() or None
+    duration = payload.get("duration") or (source_duration if has_video and not supported_durations else None)
+    duration = duration or max(supported_durations or [0])
+    if not duration:
+        return unknown("the length of the video is not known up front")
+
+    skip = []
+    if not (references or has_video):
+        skip.append("reference")
+    if not has_video:
+        skip.append("video_continuation")
+    if payload.get("generate_audio") is False and any("without_audio" in k for k in skus):
+        skip.append("with_audio")
+    rates = [(k, p) for k, p in _rates(skus, _OUTPUT_SECONDS, resolution) if not any(word in k for word in skip)]
+    if not rates:
+        return unknown("no matching price for these parameters")
+    sku, rate = max(rates, key=lambda x: x[1])
+    total, basis = rate * float(duration), f"at most {float(duration):g}s x ${rate:.4f}/s"
+
+    if has_video and any(k.startswith(_INPUT_VIDEO) for k in skus):
+        inputs = _rates(skus, _INPUT_VIDEO, resolution)
+        if not inputs or not source_duration:
+            return unknown("the price of the source video is not known up front")
+        fee = max(p for _, p in inputs)
+        total += fee * float(source_duration)
+        basis += f" + {float(source_duration):g}s source x ${fee:.4f}/s"
+    for key, unit in _PER_IMAGE.items():
+        fee = _to_float(skus.get(key))
+        if images and fee:
+            total += images * fee * unit
+            basis += f" + {images} images x ${fee * unit:.4f}"
+    floor = (_to_float(skus.get("minimum_cents_per_generation")) or 0) / 100
+    if total < floor:
+        total, basis = floor, f"minimum charge ${floor:.2f}"
+    return {"usd": round(total, 4), "basis": basis, "sku": sku}
+
+
+# ---------------------------------------------------------------------------
 # Images
 # ---------------------------------------------------------------------------
 # GET /api/v1/images/models/{id}/endpoints lists prices as
@@ -241,6 +336,9 @@ def _image_unit_price(entries: list, resolution: Optional[str], quality: Optiona
         # there is a plain price for the default.
         and not (base and ((resolution is None and p[0][1]) or (quality is None and p[0][0])))
     ]
+    if resolution == "custom" and any(p[0][1] for p in labelled):
+        # A free pixel size falls into no published step.
+        return None, None, everything
     if not matches and base:
         # The plain price is the default size. A larger one without its own
         # entry is unknown as soon as the model prices sizes separately.
@@ -280,6 +378,9 @@ def _estimate_image_endpoint(
     else:
         return _unknown("no matching price for these parameters")
     total = price * outputs
+    if references > 0 and any(_split_variant(e.get("variant"))[2] for e in out if e.get("unit") == "image"):
+        # e.g. "style_references": which references count as such is not published.
+        return _unknown("the price with reference images is not clear", [_to_float(e.get("cost_usd")) for e in out])
 
     if references > 0 and units == {"token"}:
         tokens = _REFERENCE_TOKENS.get(model)
@@ -302,6 +403,8 @@ def _estimate_image_endpoint(
             elif unit == "image":
                 fee, _, _ = _image_unit_price(inputs, resolution, None)
                 count = references
+                if any(_split_variant(e.get("variant"))[2] for e in out):
+                    fee = None
             else:
                 fee = None
             if fee is None:

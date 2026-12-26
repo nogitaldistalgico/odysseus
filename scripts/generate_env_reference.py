@@ -991,6 +991,12 @@ VARIABLE_NOTES: dict[str, tuple[str, str, str]] = {
         "On by default. Set to 0 to disable the in-process Studio job finaliser, "
         "e.g. when another worker runs it.",
     ),
+    "ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD": (
+        "Media Studio and fitness coach (fork)", USER,
+        "Most the Studio's image operations at Google may cost per calendar month "
+        "(UTC), in US dollars, for all accounts together. Defaults to 10; 0 turns "
+        "them off.",
+    ),
     "ODYSSEUS_STUDIO_REFERER": (
         "Media Studio and fitness coach (fork)", USER,
         "HTTP-Referer the Studio sends to OpenRouter for attribution.",

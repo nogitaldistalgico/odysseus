@@ -21,7 +21,7 @@ import routes.studio.studio_helpers as sh
 import routes.studio.studio_requests as rq
 import routes.studio.studio_routes as sr
 from core.database import Base, ModelEndpoint, StudioCharacter, StudioMedia, StudioRequest
-from routes.studio.studio_pricing import estimate_image_cost
+from routes.studio.studio_pricing import estimate_image_cost, video_cost_ceiling
 
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
@@ -160,7 +160,7 @@ async def test_an_id_belongs_to_its_owner(studio):
     await _order(user="bob", client_request_id=RID)
     assert len(studio.provider.posts) == 2
     with pytest.raises(HTTPException) as exc:
-        sr.get_studio_request(_request("carol"), RID)
+        await sr.get_studio_request(_request("carol"), RID)
     assert exc.value.status_code == 404
 
 
@@ -197,6 +197,7 @@ async def test_only_what_the_client_sent_is_compared(studio):
     ((403, "flagged"), "content_blocked", "blocked", False),
     ((400, "bad"), "invalid_request", "rejected", False),
     ((500, "oops"), "provider_error", "unknown", False),
+    ((502, "invalid model response"), "provider_error", "unknown", False),
     ((200, {"data": [{}]}), "provider_error", "unknown", False),
     (httpx.ConnectError("refused"), "provider_unavailable", "rejected", True),
     (httpx.ReadTimeout("late"), "timeout", "unknown", False),
@@ -207,7 +208,7 @@ async def test_failures_are_classified_and_never_resent(studio, answer, code, ou
     failed = await _order(client_request_id=RID)
     again = await _order(client_request_id=RID)
     assert failed.status_code == again.status_code >= 400
-    for body in (_body(failed), _body(again), sr.get_studio_request(_request(), RID)):
+    for body in (_body(failed), _body(again), await sr.get_studio_request(_request(), RID)):
         assert (body["error_code"], body["outcome"], body["retryable"]) == (code, outcome, retryable)
     assert len(studio.provider.posts) == 1
 
@@ -216,21 +217,23 @@ async def test_an_order_cut_off_by_a_restart_is_unknown_not_repeated(studio):
     studio.provider.gate = asyncio.Event()
     call = asyncio.create_task(_order(client_request_id=RID))
     await asyncio.sleep(0.05)
-    assert sr.get_studio_request(_request(), RID)["outcome"] is None
+    assert (await sr.get_studio_request(_request(), RID))["outcome"] is None
     rq._running.clear()  # the process is gone
-    status = sr.get_studio_request(_request(), RID)
+    sr._local_photo_jobs.clear()
+    status = await sr.get_studio_request(_request(), RID)
     assert (status["job_status"], status["outcome"], status["error_code"]) == ("failed", "unknown", "interrupted")
-    assert (await _order(client_request_id=RID)).status_code == 502
+    again = _body(await _order(client_request_id=RID))
+    assert (again["job_status"], again["outcome"]) == ("failed", "unknown")
     assert len(studio.provider.posts) == 1
     # The provider answers after all: unknown becomes ok.
     studio.provider.gate.set()
     await call
-    assert sr.get_studio_request(_request(), RID)["outcome"] == "ok"
+    assert (await sr.get_studio_request(_request(), RID))["outcome"] == "ok"
 
 
-def test_an_unknown_id_is_not_found(studio):
+async def test_an_unknown_id_is_not_found(studio):
     with pytest.raises(HTTPException) as exc:
-        sr.get_studio_request(_request(), "never-sent-1")
+        await sr.get_studio_request(_request(), "never-sent-1")
     assert exc.value.status_code == 404
 
 
@@ -259,7 +262,69 @@ async def test_videos_get_the_same_protection(studio):
     assert first["job_status"] == "pending" and first["outcome"] is None
     # The provider has a job number, so a restart does not make it unknown.
     rq._running.clear()
-    assert sr.get_studio_request(_request(), RID)["job_status"] == "pending"
+    assert (await sr.get_studio_request(_request(), RID))["job_status"] == "pending"
+
+
+async def _video(**fields):
+    return await sr.generate_video(_request(), sr.VideoGenRequest(**{
+        "prompt": "waves", "model": "acme/film", "client_request_id": RID, **fields}))
+
+
+async def test_an_accepted_video_is_found_even_if_recording_the_order_failed(studio, monkeypatch):
+    studio.provider.answer = (202, {"id": "gen-1", "polling_url": "https://openrouter.ai/api/v1/videos/gen-1"})
+    find, broken = rq._find, []
+
+    def failing_find(db, *key):
+        if studio.provider.posts and not broken:
+            broken.append(1)
+            raise RuntimeError("database is locked")
+        return find(db, *key)
+
+    monkeypatch.setattr(rq, "_find", failing_find)
+    first = _body(await _video())
+    status = await sr.get_studio_request(_request(), RID)
+    assert broken and status["job_status"] == "pending" and status["media"]["id"] == first["id"]
+    assert _body(await _video())["id"] == first["id"] and len(studio.provider.posts) == 1
+
+
+async def test_failing_before_anything_is_sent_is_not_unknown(studio, monkeypatch):
+    async def broken(*args):
+        raise RuntimeError("no such bucket")
+
+    monkeypatch.setattr(sr, "_get_preprocessed_s3_url", broken)
+    failed = _body(await _video(media_references=[{"id": "st_x"}]))
+    assert (failed["error_code"], failed["outcome"]) == ("internal_error", "rejected")
+    assert studio.provider.posts == []
+
+
+async def test_the_cap_covers_what_is_really_sent(studio, monkeypatch):
+    # One second is raised to the shortest length the model makes, and sound
+    # is on unless somebody turns it off.
+    async def constraints(model_id):
+        return {"supported_durations": [4, 6, 8], "pricing_skus": {
+            "duration_seconds_with_audio": "0.40", "duration_seconds_without_audio": "0.20"}}
+
+    monkeypatch.setattr(sr, "get_model_constraints", constraints)
+    studio.provider.answer = (202, {"id": "gen-1", "polling_url": "https://openrouter.ai/api/v1/videos/gen-1"})
+    over = await _video(duration=1, max_cost_usd=0.5)
+    assert over.status_code == 422 and studio.provider.posts == []
+    assert _body(await _video(duration=1, max_cost_usd=1.6))["estimated_cost_usd"] == 1.6
+
+
+async def test_a_repeat_that_does_not_want_to_wait_does_not(studio):
+    studio.provider.gate = asyncio.Event()
+    first = asyncio.create_task(_order(client_request_id=RID))
+    await asyncio.sleep(0.05)
+    repeat = _body(await asyncio.wait_for(_order(client_request_id=RID, wait=False), 1))
+    assert repeat["job_status"] == "pending"
+    studio.provider.gate.set()
+    assert _body(await first)["id"] == repeat["id"]
+
+
+async def test_a_repeat_carries_the_whole_answer(studio):
+    first = _body(await _order(client_request_id=RID, background="transparent"))
+    again = _body(await _order(client_request_id=RID, background="transparent"))
+    assert again["ignored_parameters"] == first["ignored_parameters"] == ["background"]
 
 
 # --- photos as jobs --------------------------------------------------------
@@ -279,7 +344,7 @@ async def test_a_failed_photo_job_reports_why(studio):
     studio.provider.answer = (402, "no credits")
     started = _body(await _order(client_request_id=RID, wait=False))
     await asyncio.gather(*[job[0] for job in sr._local_photo_jobs.values()])
-    status = sr.get_studio_request(_request(), RID)
+    status = await sr.get_studio_request(_request(), RID)
     assert (status["job_status"], status["error_code"], status["retryable"]) == ("failed", "insufficient_credits", False)
     assert status["media"]["id"] == started["id"]
 
@@ -340,6 +405,10 @@ NANO = "google/gemini-nano-banana-3"
     ([_image(0.02), _image(0.035, "high_resolution")], {"resolution": "2K"}, None),
     ([_image(0.03), _image(0.003, billable="input_image")], {"reference_image_count": 2}, 0.036),
     ([_image(0.1), _image(0.005, unit="request", billable="input_reference")], {"reference_image_count": 3}, 0.105),
+    ([_image(0.06), _image(0.065, "style_references")], {}, 0.06),
+    ([_image(0.06), _image(0.065, "style_references")], {"reference_image_count": 1}, None),
+    ([_image(0.04)], {"resolution": "custom"}, 0.04),
+    ([_image(0.03), _image(0.06, "2k")], {"resolution": "custom"}, None),
     ([_image(0.03, unit="megapixel")], {}, None),
     ([_image(3e-05, unit="token")], {}, None),
     ([], {}, None),
@@ -358,6 +427,37 @@ def test_nano_banana_is_priced_from_documented_token_counts(args, usd):
     pricing = [_image(3e-05, unit="token")]
     result = estimate_image_cost([{"pricing": pricing}, {"pricing": pricing}], model=NANO, **args)
     assert result["usd"] == (None if usd is None else pytest.approx(usd, abs=1e-4))
+
+
+# Real price lists from GET /api/v1/videos/models, 2026-12-26.
+VEO = {"duration_seconds_with_audio": "0.40", "duration_seconds_without_audio": "0.20",
+       "duration_seconds_with_audio_4k": "0.60", "duration_seconds_without_audio_4k": "0.40"}
+HEYGEN = {"duration_seconds_480p": "0.02", "long_duration_seconds_480p": "0.02", "reference_input_images": "0.04",
+          "reference_duration_seconds_480p": "0.025", "long_reference_duration_seconds_480p": "0.025"}
+WAN = {"duration_seconds_480p": "0.05", "duration_seconds_720p": "0.1", "input_video_seconds_480p": "0.05",
+       "input_video_seconds_720p": "0.1"}
+PICTURE, FILM = {"type": "image_url"}, {"type": "video_url"}
+
+
+@pytest.mark.parametrize(("skus", "payload", "source", "usd"), [
+    (VEO, {"duration": 4, "generate_audio": False}, None, 1.6),   # resolution open: 4K counts
+    (VEO, {"duration": 4, "generate_audio": False, "resolution": "720p"}, None, 0.8),
+    (VEO, {"duration": 4, "resolution": "720p"}, None, 1.6),
+    (VEO, {"resolution": "720p"}, None, 3.2),                     # length open: the longest counts
+    (HEYGEN, {"duration": 10, "resolution": "480p"}, None, 0.2),
+    (HEYGEN, {"duration": 10, "resolution": "480p", "input_references": [PICTURE] * 3}, None, 0.37),
+    (WAN, {"duration": 5, "resolution": "720p", "input_video": {}, "input_references": [FILM]}, 6.0, 1.1),
+    (WAN, {"duration": 5, "resolution": "720p", "input_video": {}}, None, None),
+    ({"cents_per_second_output": "28", "minimum_cents_per_generation": "56"}, {"duration": 1}, None, 0.56),
+    ({"cents_per_second_output_low_720p": "10", "cents_per_second_output_high_720p": "12"},
+     {"duration": 5, "resolution": "720p"}, None, 0.6),
+    ({"video_tokens": "0.000007"}, {"duration": 5}, None, None),
+    ({"duration_seconds": "0.1", "brand_new_fee": "9"}, {"duration": 5}, None, None),
+    ({}, {"duration": 5}, None, None),
+])
+def test_the_most_a_video_can_cost(skus, payload, source, usd):
+    result = video_cost_ceiling(skus, payload, supported_durations=[4, 6, 8], source_duration=source)
+    assert result["usd"] == (None if usd is None else pytest.approx(usd)) and result["basis"]
 
 
 def test_an_open_price_names_the_published_span():
@@ -399,12 +499,17 @@ async def test_photos_remember_their_sources(studio, monkeypatch):
     lambda r: sr.studio_library(r, offset=0, limit=10),
     lambda r: sr.get_studio_media(r, "x.png"),
     lambda r: sr.get_studio_thumbnail(r, "x.jpg"),
+    lambda r: sr.get_studio_models(r),
+    lambda r: sr.get_model_constraints_endpoint(r, "acme/film"),
+    lambda r: sr.get_studio_request(r, RID),
 ])
-def test_tokens_need_the_chat_scope(studio, call):
+async def test_tokens_need_the_chat_scope(studio, call):
     request = _request()
     request.state = SimpleNamespace(api_token=True, api_token_owner="alice", api_token_scopes=["email:read"])
     with pytest.raises(HTTPException) as exc:
-        call(request)
+        result = call(request)
+        if asyncio.iscoroutine(result):
+            await result
     assert exc.value.status_code == 403
 
 

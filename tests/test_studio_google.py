@@ -1,0 +1,169 @@
+"""Nano Banana 3 at Google: what is sent, what is refused before paying, and
+how answers are read. No test touches the network."""
+import base64
+import io
+
+import pytest
+from PIL import Image
+
+import routes.studio.studio_google as g
+from routes.studio.studio_requests import StudioError
+
+
+def _png(size=(1024, 1024), color=(10, 20, 30), mode="RGB", fmt="PNG", **save):
+    out = io.BytesIO()
+    Image.new(mode, size, color).save(out, fmt, **save)
+    return out.getvalue()
+
+
+def _mask(size=(1024, 1024), box=(256, 256, 768, 768)):
+    image = Image.new("L", size, 0)
+    if box:
+        image.paste(255, box)
+    out = io.BytesIO()
+    image.save(out, "PNG")
+    return out.getvalue()
+
+
+def _decode(part):
+    return Image.open(io.BytesIO(base64.b64decode(part["inlineData"]["data"])))
+
+
+def _refused(call):
+    with pytest.raises(StudioError) as exc:
+        call()
+    assert exc.value.status_code == 422 and exc.value.error_code == "invalid_request"
+    return exc.value.detail
+
+
+def test_an_edit_names_source_and_mask():
+    order = g.build_inpaint(_png(), _mask(), "a red hat", [_png((64, 64), fmt="JPEG")])
+    base, mask, reference, text = order.body["contents"][0]["parts"]
+    assert base["imageMetadata"] == {"referenceType": "BASE_IMAGE"}
+    assert mask["imageMetadata"] == {"referenceType": "MASK"}
+    assert "imageMetadata" not in reference and reference["inlineData"]["mimeType"] == "image/jpeg"
+    assert text == {"text": "a red hat"}
+    # Google takes its size from the source and rejects some of these fields.
+    assert "imageConfig" not in order.body["generationConfig"]
+
+
+def test_a_smaller_mask_is_scaled_and_stays_black_and_white():
+    order = g.build_inpaint(_png((1600, 1200)), _mask((400, 300), (100, 100, 200, 200)), "x", [])
+    mask = _decode(order.body["contents"][0]["parts"][1])
+    assert mask.size == (1600, 1200)
+    assert {v for _, v in mask.convert("L").getcolors()} == {0, 255}
+
+
+def test_a_mask_painted_on_a_transparent_layer_works():
+    layer = Image.new("RGBA", (1024, 1024), (255, 255, 255, 0))
+    layer.paste((255, 255, 255, 255), (0, 0, 100, 100))
+    out = io.BytesIO()
+    layer.save(out, "PNG")
+    order = g.build_inpaint(_png(), out.getvalue(), "x", [])
+    assert order.mask.getbbox() == (0, 0, 100, 100)
+
+
+@pytest.mark.parametrize(("source", "mask", "prompt", "word"), [
+    (_png((400, 1024)), _mask((400, 1024)), "x", "512"),
+    (_png((3000, 2000)), _mask((3000, 2000)), "x", "megapixels"),
+    (_png(mode="RGBA", color=(1, 2, 3, 100)), _mask(), "x", "transparent"),
+    (_png(), _mask((1024, 512)), "x", "shape"),
+    (_png(), _mask(box=None), "x", "empty"),
+    (_png(), _mask(), "  ", "prompt"),
+    (b"not an image", _mask(), "x", "readable"),
+    (_png((512, 4200)), _mask((512, 4200)), "x", "narrow"),
+])
+def test_unusable_edits_are_refused_before_paying(source, mask, prompt, word):
+    assert word in _refused(lambda: g.build_inpaint(source, mask, prompt, []))
+
+
+def test_too_many_references_are_refused():
+    assert "12" in _refused(lambda: g.build_inpaint(_png(), _mask(), "x", [_png((32, 32))] * 13))
+
+
+def test_an_upscale_carries_only_the_image():
+    source = _png(fmt="JPEG")
+    body = g.build_upscale(source, "4K").body
+    (part,) = body["contents"][0]["parts"]
+    assert base64.b64decode(part["inlineData"]["data"]) == source  # untouched original
+    assert body["generationConfig"] == {
+        "responseModalities": ["IMAGE"], "imageConfig": {"task": "UPSCALE", "imageSize": "4K"},
+    }
+
+
+def test_a_rotated_photo_is_sent_upright():
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    body = g.build_upscale(_png((800, 600), fmt="JPEG", exif=exif), "2K").body
+    assert _decode(body["contents"][0]["parts"][0]).size == (600, 800)
+
+
+@pytest.mark.parametrize(("size", "target", "word"), [
+    ((1024, 1024), "8K", "2K first"),
+    ((2048, 2048), "2K", "already"),
+    ((8, 8), "2K", "small"),
+])
+def test_pointless_upscales_are_refused(size, target, word):
+    assert word in _refused(lambda: g.build_upscale(_png(size), target))
+
+
+def test_8k_from_a_2k_image_is_possible():
+    assert g.build_upscale(_png((2048, 2048)), "8K").cost["usd"] == pytest.approx(0.3419, abs=1e-4)
+
+
+def _answer(*parts, reason="STOP", **extra):
+    return {"candidates": [{"content": {"parts": list(parts)}, "finishReason": reason}], **extra}
+
+
+def _image_part(data=b"img", **extra):
+    return {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(data).decode()}, **extra}
+
+
+def test_drafts_and_text_are_skipped():
+    answer = _answer({"text": "ok"}, _image_part(b"draft", thought=True), _image_part(b"final"))
+    assert g.parse_images(answer) == [b"final"]
+
+
+@pytest.mark.parametrize(("answer", "code"), [
+    ({"promptFeedback": {"blockReason": "SAFETY"}}, "content_blocked"),
+    (_answer(reason="IMAGE_SAFETY"), "content_blocked"),
+    (_answer(reason="NO_IMAGE"), "no_image"),
+    (_answer({"text": "sorry"}), "provider_error"),
+    ({}, "provider_error"),
+    (None, "provider_error"),
+])
+def test_missing_images_say_why(answer, code):
+    with pytest.raises(StudioError) as exc:
+        g.parse_images(answer)
+    assert exc.value.error_code == code
+
+
+@pytest.mark.parametrize(("status", "body", "code"), [
+    (400, {"error": {"details": [{"reason": "API_KEY_INVALID"}]}}, "auth_failed"),
+    (400, {"error": {"status": "INVALID_ARGUMENT"}}, "invalid_request"),
+    (403, None, "auth_failed"),
+    (402, None, "insufficient_credits"),
+    (429, None, "rate_limited"),
+    (503, "busy", "provider_unavailable"),
+])
+def test_http_errors_are_classified(status, body, code):
+    assert g.error_code(status, body) == code
+
+
+def test_cost_follows_the_reported_tokens():
+    usage = {
+        "promptTokenCount": 2240, "candidatesTokenCount": 1700, "thoughtsTokenCount": 500,
+        "candidatesTokensDetails": [{"modality": "IMAGE", "tokenCount": 1680}],
+    }
+    assert g.computed_cost({"usageMetadata": usage}) == pytest.approx(2240 * 1.5e-6 + 520 * 7.5e-6 + 1680 * 30e-6)
+    assert g.computed_cost({}) is None
+
+
+def test_nothing_outside_the_mask_changes():
+    order = g.build_inpaint(_png(), _mask(), "x", [])
+    result = Image.open(io.BytesIO(g.keep_unmasked(_png((512, 512), (200, 0, 0)), order.source, order.mask)))
+    assert result.size == (1024, 1024)
+    assert result.getpixel((512, 512)) == (200, 0, 0)
+    untouched = Image.composite(Image.new("RGB", result.size), result, order.mask)
+    expected = Image.composite(Image.new("RGB", result.size), order.source, order.mask)
+    assert untouched.tobytes() == expected.tobytes()

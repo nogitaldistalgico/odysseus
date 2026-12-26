@@ -626,6 +626,7 @@ class StudioRequest(TimestampMixin, Base):
     status_code       = Column(Integer, nullable=True)
     error             = Column(Text, nullable=True)
     error_code        = Column(String, nullable=True)
+    extras            = Column(Text, nullable=True)  # JSON: answer fields that are not on the media
 
     __table_args__ = (
         UniqueConstraint("owner", "client_request_id", name="uq_studio_requests_owner_id"),

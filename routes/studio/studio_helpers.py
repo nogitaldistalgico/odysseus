@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from core.database import StudioMedia, ModelEndpoint
 from src.auth_helpers import _auth_disabled, require_api_token_scope, require_user
 from src.settings import get_user_setting, load_settings
+from routes.studio.studio_google import GOOGLE_HOST
 from routes.studio.studio_requests import media_outcome
 from fastapi import Request, HTTPException
 
@@ -333,13 +334,20 @@ def local_job_headers(db, model_id: str, owner, url: str) -> dict:
 
 def get_openrouter_api_key(db) -> Optional[str]:
     """Retrieve the OpenRouter API key from the database."""
-    # Look for endpoint where kind is openrouter or base_url contains openrouter.ai
+    return _endpoint_api_key(db, "openrouter.ai")
+
+
+def get_google_api_key(db) -> Optional[str]:
+    """The key of the Gemini endpoint in Settings -> Models."""
+    return _endpoint_api_key(db, GOOGLE_HOST)
+
+
+def _endpoint_api_key(db, host: str) -> Optional[str]:
     from src.endpoint_resolver import resolve_endpoint_runtime
     
-    # Try endpoints marked explicitly as openrouter
     ep = db.query(ModelEndpoint).filter(
         ModelEndpoint.is_enabled == True,
-        ModelEndpoint.base_url.like("%openrouter.ai%")
+        ModelEndpoint.base_url.like(f"%{host}%")
     ).first()
     
     if not ep:

@@ -70,13 +70,25 @@ Alle Felder sind freiwillig. Ohne sie antworten die Routen wie zuvor. Code: `rou
 - **`GET /api/studio/requests/{client_request_id}`**: Stand eines Auftrags. 404 heißt, er kam nie an. Dann mit derselben Kennung erneut senden.
 - **`outcome`** (`ok`, `rejected`, `blocked`, `unknown`, `null` solange er läuft), **`error_code`** und **`retryable`** an Aufträgen und Medien. Bei `unknown` wurde die Anfrage abgeschickt und möglicherweise berechnet. Der Server wiederholt nie selbst.
 - **`wait: false`** bei `generate/photo`: sofortige Antwort mit `job_status` „pending“, Abfrage über `/api/studio/jobs/{id}`.
-- **`max_cost_usd`**: Liegt die Schätzung darüber oder ist sie unbekannt, kommt 422, bevor etwas gesendet wird.
+- **`max_cost_usd`**: Geprüft wird die fertige Anfrage kurz vor dem Absenden. Was sie offen lässt (Länge, Auflösung, Ton), zählt mit dem höchsten veröffentlichten Preis. Liegt der Betrag darüber oder ist er unbekannt, kommt 422, und die Kennung bleibt frei. `estimated_cost_usd` am Medium nennt diesen Höchstbetrag.
 - **`estimate-cost`** schätzt auch Bilder, mit den Preisen aus `/api/v1/images/models/{id}/endpoints`. Lässt der veröffentlichte Preis etwas offen, ist `usd` `null`, `basis` nennt den Grund und `usd_range` die Spanne. `cost_usd` am Medium steht nur dort, wenn der Anbieter die Kosten gemeldet hat.
 - **`resolution`, `aspect_ratio`, `background`, `quality`, `output_format`** gehen bei OpenRouter-Bildern nur raus, wenn der Client sie ausdrücklich schickt und das Modell sie führt. Der Rest steht in `ignored_parameters`. `reference_quality: "original"` schickt Vorlagen unverkleinert.
 - `source_media_id` und `source_media_ids` nennen auch bei Bildern die verwendeten Studio-Medien.
 - API-Tokens brauchen für alle Studio-Routen das Recht `chat`.
 
 Tests: `tests/test_studio_paid_requests.py`.
+
+## Media Studio: Bildbearbeitung direkt bei Google
+
+`POST /api/studio/image-ops` ändert einen Bildbereich unter einer Maske (`inpaint`) oder skaliert hoch (`upscale`, 2K bis 8K) mit `gemini-nano-banana-3` über die Gemini-API, denn OpenRouter bietet beides nicht an. Immer ein Job, `client_request_id` ist Pflicht. Code: `routes/studio/studio_image_ops.py` (Ablauf), `routes/studio/studio_google.py` (Format, Grenzen, Kosten).
+
+- Schlüssel: ein Endpunkt mit `generativelanguage.googleapis.com` unter Settings -> Models.
+- Maske: PNG, weiß wird geändert, gleiches Seitenverhältnis wie die Vorlage. Außerhalb der Maske bleibt jedes Pixel erhalten (`keep_unmasked`).
+- Vorlagen gehen in voller Größe raus. Was Google ablehnen oder umsonst berechnen würde, wird vorher mit 422 abgewiesen.
+- Monatsgrenze für alle Konten zusammen: `ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD`, Standard 10, 0 schaltet ab. Laufende und möglicherweise berechnete Aufträge zählen mit. `GET /api/studio/image-ops` zeigt Verfügbarkeit, Grenze und Verbrauch.
+- Preis vorab: `estimate-cost` mit `operation`.
+
+Tests: `tests/test_studio_google.py`, `tests/test_studio_image_ops.py`.
 
 ## Media Studio: Referenzbilder
 

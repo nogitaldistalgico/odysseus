@@ -27,7 +27,7 @@ from routes.studio.studio_helpers import (
     resolve_local_photo_model, resolve_local_video_model, _local_catalog,
 )
 from routes.studio.studio_requests import (
-    PaidRequest, StudioError, reported_cost, request_status, run_paid_request, submit,
+    PaidRequest, StudioError, approve_cost, reported_cost, request_status, run_paid_request, stamp, submit,
 )
 from routes.studio.studio_preprocess import (
     get_model_constraints, preprocess_reference_image, validate_payload_params,
@@ -335,6 +335,7 @@ async def get_studio_models(request: Request):
     supports_seed) come from each endpoint's own GET /models, video models
     and their constraints from its GET /videos/models.
     """
+    require_api_token_scope(request, "chat")
     models = await _openrouter_studio_models()
     photos, videos = [], []
     try:
@@ -578,6 +579,7 @@ async def get_model_constraints_endpoint(request: Request, model_id: str):
     }
     ```
     """
+    require_api_token_scope(request, "chat")
     if is_local_model_id(model_id):
         # Local models are described by their endpoint's /videos/models, not
         # the OpenRouter cache; a local photo model has no video constraints.
@@ -613,6 +615,8 @@ class CostEstimateRequest(BaseModel):
     # Images only.
     quality: Optional[str] = None
     output_count: int = Field(default=1, ge=1, le=10)
+    # One of image-ops; resolution is then the size of the result.
+    operation: Optional[Literal["inpaint", "upscale"]] = None
 
 
 @router.post("/api/studio/estimate-cost")
@@ -630,6 +634,18 @@ async def estimate_cost(request: Request, req: CostEstimateRequest):
 
 async def _estimate(req: CostEstimateRequest) -> Dict[str, Any]:
     from routes.studio.studio_pricing import estimate_image_cost, estimate_video_cost
+
+    if req.operation:
+        from routes.studio import studio_google as google
+        size = str(req.resolution or ("2K" if req.operation == "upscale" else "1K")).upper()
+        if size not in google.IMAGE_TOKENS:
+            raise HTTPException(422, f"Unknown resolution '{req.resolution}'.")
+        # The source always goes along, for an edit also its mask.
+        inputs = 1 if req.operation == "upscale" else 2 + max(0, req.reference_image_count)
+        return {
+            **google.estimate(req.operation, size, inputs),
+            "model": google.GOOGLE_MODEL_ID, "duration": None, "currency": "USD",
+        }
 
     if is_local_model_id(req.model):
         return {
@@ -694,52 +710,53 @@ async def _openrouter_image_endpoints(model_id: str) -> Optional[list]:
     return endpoints
 
 
-async def _estimate_request(model_setting: str, user, req) -> Dict[str, Any]:
-    """The estimate for a generation request as it would be sent."""
-    if isinstance(req, VideoEditRequest):
-        return {"usd": None, "basis": "the price of a video edit is not known up front"}
-    model = req.model or get_user_setting(model_setting, user, load_settings().get(model_setting, ""))
-    if not model:
-        return {"usd": None, "basis": "no model specified"}
-    references = len([r for r in req.media_references or [] if r.id])
-    references += len([m for m in (getattr(req, "base_media_id", None) or "").split(",") if m.strip()])
-    if req.character_ids:
-        # How many images a character adds is only known once they are loaded.
-        db = SessionLocal()
-        try:
-            characters = db.query(StudioCharacter).filter(
-                StudioCharacter.id.in_(req.character_ids), StudioCharacter.owner_id == user,
-            ).all()
-            references += sum(len(json.loads(c.images_json or "[]")) for c in characters)
-        finally:
-            db.close()
-    resolution = req.resolution
-    if isinstance(req, PhotoGenRequest):
-        if req.size:
-            return {"usd": None, "basis": "no price is published for a free size; use resolution"}
-        if not is_local_model_id(model):
-            sent, _ = await _photo_model_parameters(req, model)
-            resolution = sent.get("resolution")
+async def _estimate_photo_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """The price of a finished OpenRouter image payload."""
     return await _estimate(CostEstimateRequest(
-        model=model, duration=getattr(req, "duration", None), resolution=resolution,
-        generate_audio=getattr(req, "generate_audio", None), quality=getattr(req, "quality", None),
-        reference_image_count=references, is_continuation=getattr(req, "use_real_continuation", False),
+        model=payload["model"], quality=payload.get("quality"),
+        resolution="custom" if payload.get("size") else payload.get("resolution"),
+        reference_image_count=len(payload.get("input_references") or []),
     ))
 
 
-async def _paid(user, operation: str, req: PaidRequest, work, estimate):
+async def _approve_video_cost(payload: Dict[str, Any], constraints: dict, source_duration: Optional[float] = None) -> None:
+    from routes.studio.studio_pricing import video_cost_ceiling
+
+    async def _ceiling():
+        return video_cost_ceiling(
+            constraints.get("pricing_skus"), payload,
+            supported_durations=constraints.get("supported_durations"), source_duration=source_duration,
+        )
+    await approve_cost(_ceiling)
+
+
+async def _free_of_charge() -> Dict[str, Any]:
+    return {"usd": 0.0, "basis": "local model, free"}
+
+
+async def _paid(user, operation: str, req: PaidRequest, work):
     return await run_paid_request(
-        SessionLocal, owner=user, operation=operation, req=req,
-        work=work, estimate=estimate, to_dict=_media_to_dict,
+        SessionLocal, owner=user, operation=operation, req=req, work=work, to_dict=_media_to_dict,
     )
 
 
 @router.get("/api/studio/requests/{client_request_id}")
-def get_studio_request(request: Request, client_request_id: str):
+async def get_studio_request(request: Request, client_request_id: str):
     """What became of an order. 404: it never arrived, so send it again under
     the same id."""
+    # async on purpose: from a worker thread this could look at an order
+    # between its commit and its task and call it interrupted.
     user = require_studio_privilege(request)
     status = request_status(SessionLocal, user, client_request_id, _media_to_dict)
+    media = (status or {}).get("media") or {}
+    if media.get("media_type") == "photo" and media.get("job_status") == "pending":
+        db = SessionLocal()
+        try:
+            lost = fail_orphaned_photo_jobs(db, media["id"])
+        finally:
+            db.close()
+        if lost:
+            status = request_status(SessionLocal, user, client_request_id, _media_to_dict)
     if status is None:
         raise HTTPException(404, "Unknown client_request_id")
     return status
@@ -1023,6 +1040,7 @@ async def _delete_studio_media(request: Request, media_id: str):
             cancel = _local_cancel_request(db, m)
             m.job_status = "failed"
             m.error = "Cancelled."
+            m.error_code = "cancelled"
         db.commit()
     finally:
         db.close()
@@ -1231,8 +1249,12 @@ def _photo_source_ids(db, req: PhotoGenRequest, user) -> List[str]:
     """Ids of the caller's Studio items this photo is based on; uploads have none."""
     wanted = [m.strip() for m in (req.base_media_id or "").split(",")]
     wanted += [r.id for r in req.media_references or []]
+    return _owned_media_ids(db, wanted, user)
+
+
+def _owned_media_ids(db, file_ids: List[str], user) -> List[str]:
     found = []
-    for file_id in filter(None, wanted):
+    for file_id in filter(None, file_ids):
         m = db.query(StudioMedia).filter(
             (StudioMedia.id == file_id) | (StudioMedia.filename == file_id)
         ).first()
@@ -1247,9 +1269,9 @@ def _set_sources(media: StudioMedia, source_ids: List[str]) -> None:
         media.source_media_ids = json.dumps(source_ids)
 
 
-def _set_cost(media: StudioMedia, cost: Optional[float]) -> None:
+def _set_cost(media: StudioMedia, cost: Optional[float], basis: str = "provider") -> None:
     if cost is not None:
-        media.cost_usd, media.cost_basis = cost, "provider"
+        media.cost_usd, media.cost_basis = cost, basis
 
 
 def _set_image_size(media: StudioMedia, path: str) -> None:
@@ -1264,12 +1286,14 @@ def _set_image_size(media: StudioMedia, path: str) -> None:
 async def _start_cloud_photo_job(db, req: PhotoGenRequest, target_model: str, user) -> Dict[str, Any]:
     """An OpenRouter photo as a job, polled like a local one."""
     headers, payload, ignored = await _prepare_openrouter_photo(db, req, target_model, user)
+    await approve_cost(lambda: _estimate_photo_payload(payload))
     media_id = f"st_{uuid.uuid4().hex[:12]}"
     media = StudioMedia(
         id=media_id, filename=f"{media_id}.png", media_type="photo", prompt=req.prompt,
         model=target_model, owner=user, seed=req.seed, job_status="pending", generation_mode="generate",
     )
     _set_sources(media, _photo_source_ids(db, req, user))
+    stamp(media)
     db.add(media)
     db.commit()
 
@@ -1397,6 +1421,7 @@ def _local_photo_request_key(user, target_model: str, payload: dict) -> str:
 
 
 async def _start_local_photo_job(db, req: PhotoGenRequest, target_model: str, user) -> Dict[str, Any]:
+    await approve_cost(_free_of_charge)
     base, headers, payload = await _prepare_local_photo(db, req, target_model, user)
 
     key = _local_photo_request_key(user, target_model, payload)
@@ -1421,6 +1446,7 @@ async def _start_local_photo_job(db, req: PhotoGenRequest, target_model: str, us
         generation_mode="generate",
     )
     _set_sources(media, _photo_source_ids(db, req, user))
+    stamp(media)
     db.add(media)
     db.commit()
     # No await between the commit and registering the task, so the orphan
@@ -1438,7 +1464,7 @@ async def _run_local_photo_job(media_id: str, base: str, headers: dict, payload:
     await _run_photo_job(media_id, _produce, "local_failed")
 
 
-async def _run_photo_job(media_id: str, produce, failed_code: str) -> None:
+async def _run_photo_job(media_id: str, produce, failed_code: str, cost_basis: str = "provider") -> None:
     """Finish a pending photo with what *produce* returns:
     ``(image_bytes, content_type, url, cost)``."""
     filename = filepath = None
@@ -1470,8 +1496,9 @@ async def _run_photo_job(media_id: str, produce, failed_code: str) -> None:
             m.filename = filename
             m.file_size = os.path.getsize(filepath)
             m.job_status = "completed"
+            m.error = m.error_code = None
             _set_image_size(m, filepath)
-            _set_cost(m, cost)
+            _set_cost(m, cost, cost_basis)
         else:
             m.job_status = "failed"
             m.error = error[:2000]
@@ -1509,7 +1536,6 @@ async def generate_photo(request: Request, req: PhotoGenRequest):
     user = require_studio_privilege(request)
     return await _paid(
         user, "generate_photo", req, lambda: _generate_photo(user, req),
-        lambda: _estimate_request("studio_openrouter_photo_model", user, req),
     )
 
 
@@ -1526,8 +1552,18 @@ async def _generate_photo(user, req: PhotoGenRequest):
 
         if not req.wait:
             return await _start_cloud_photo_job(db, req, target_model, user)
+        if req.client_request_id:
+            # The item exists from the start, so a repeat can find it.
+            media = await _start_cloud_photo_job(db, req, target_model, user)
+            await _local_photo_jobs[media["id"]][0]
+            db.expire_all()
+            done = db.get(StudioMedia, media["id"])
+            if done.job_status == "failed":
+                raise StudioError(500, done.error or "The image failed.", done.error_code or "provider_error")
+            return {**_media_to_dict(done), "ignored_parameters": media["ignored_parameters"]}
 
         headers, payload, ignored = await _prepare_openrouter_photo(db, req, target_model, user)
+        await approve_cost(lambda: _estimate_photo_payload(payload))
         async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
             image_bytes, content_type, url_data, cost = await _call_openrouter_photo(client, headers, payload)
 
@@ -1556,6 +1592,7 @@ async def _generate_photo(user, req: PhotoGenRequest):
         _set_sources(new_media, _photo_source_ids(db, req, user))
         _set_image_size(new_media, filepath)
         _set_cost(new_media, cost)
+        stamp(new_media)
         db.add(new_media)
         db.commit()
         
@@ -1577,7 +1614,6 @@ async def generate_video(request: Request, req: VideoGenRequest):
     user = require_studio_privilege(request)
     return await _paid(
         user, "generate_video", req, lambda: _generate_video(user, req),
-        lambda: _estimate_request("studio_openrouter_video_model", user, req),
     )
 
 
@@ -1733,6 +1769,10 @@ async def _generate_video(user, req: VideoGenRequest):
         # Validate / correct resolution, aspect_ratio, duration against
         # what the target model actually supports.
         payload = validate_payload_params(payload, constraints)
+        if local:
+            await approve_cost(_free_of_charge)
+        else:
+            await _approve_video_cost(payload, constraints)
 
         async with httpx.AsyncClient(timeout=180, follow_redirects=not local) as client:
             # OpenRouter typically returns job/polling info with 202 Accepted
@@ -1781,6 +1821,7 @@ async def _generate_video(user, req: VideoGenRequest):
                     f.write(vid_resp.content)
                 new_media.file_size = os.path.getsize(filepath)
 
+            stamp(new_media)
             db.add(new_media)
             db.commit()
 
@@ -2211,7 +2252,6 @@ async def extend_video(request: Request, req: VideoExtendRequest):
     user = require_studio_privilege(request)
     return await _paid(
         user, "extend_video", req, lambda: _extend_video(user, req),
-        lambda: _estimate_request("studio_openrouter_video_model", user, req),
     )
 
 
@@ -2349,6 +2389,7 @@ async def _extend_video(user, req: VideoExtendRequest):
 
         # Validate payload params
         payload = validate_payload_params(payload, constraints)
+        await _approve_video_cost(payload, constraints, source.duration)
 
         # 4. Send to OpenRouter
         async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
@@ -2409,6 +2450,7 @@ async def _extend_video(user, req: VideoExtendRequest):
                     except Exception as e:
                         logger.warning("Concatenation failed, keeping segment only: %s", e)
 
+            stamp(new_media)
             db.add(new_media)
             db.commit()
 
@@ -2440,7 +2482,6 @@ async def edit_video(request: Request, req: VideoEditRequest):
     user = require_studio_privilege(request)
     return await _paid(
         user, "edit_video", req, lambda: _edit_video(user, req),
-        lambda: _estimate_request("studio_openrouter_video_model", user, req),
     )
 
 
@@ -2533,6 +2574,7 @@ async def _edit_video(user, req: VideoEditRequest):
             payload["aspect_ratio"] = req.aspect_ratio
 
         payload = validate_payload_params(payload, constraints)
+        await _approve_video_cost(payload, constraints, source.duration)
 
         # 4. Send to OpenRouter
         async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
@@ -2581,6 +2623,7 @@ async def _edit_video(user, req: VideoEditRequest):
                     except Exception:
                         pass
 
+            stamp(new_media)
             db.add(new_media)
             db.commit()
             return _media_to_dict(new_media)
@@ -2838,3 +2881,7 @@ async def generate_magic_prompt(request: Request, req: MagicPromptRequest):
         raise HTTPException(500, str(e))
     finally:
         db.close()
+
+
+# The image operations register themselves on this router.
+import routes.studio.studio_image_ops  # noqa: E402,F401
