@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from core.database import SessionLocal, ScheduledTask, TaskRun, NotificationLog
 from core.constants import internal_api_base
-from src.auth_helpers import require_user_api_aware
+from src.auth_helpers import require_user_api_aware, storage_owner_for_request
 from src.constants import DATA_DIR, EMAIL_URGENCY_CACHE_DIR
 from src.endpoint_resolver import resolve_owner_registered_endpoint_url
 from src.task_action_policy import (
@@ -21,7 +21,7 @@ from src.task_action_policy import (
     owner_has_admin_task_privileges,
 )
 from src.task_scheduler import compute_next_run, is_valid_cron, HOUSEKEEPING_DEFAULTS
-from routes.prefs_routes import _load_for_user, _save_for_user
+from routes.prefs_routes import _load_for_user, _update_off_loop
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +312,11 @@ def setup_task_routes(task_scheduler) -> APIRouter:
         # keeps None, not "", as the owner of new tasks.
         return require_user_api_aware(request) or None
 
+    def _notification_owner(request: Request):
+        # With AUTH_ENABLED=false no request carries a user, so fall back to
+        # the reserved local owner instead of rejecting every toast.
+        return _owner(request) or storage_owner_for_request(request)
+
     async def _generate_task_name(prompt: str, owner: Optional[str] = None) -> str:
         """Use LLM to generate a short task name from the prompt."""
         try:
@@ -394,12 +399,14 @@ def setup_task_routes(task_scheduler) -> APIRouter:
     @router.post("/onboarding")
     async def update_tasks_onboarding(request: Request, body: dict):
         user = _owner(request)
-        prefs = _load_for_user(user) or {}
-        prefs["tasks_opened"] = True
         enable = bool(body.get("enabled"))
+        # Onboarding owns only these keys. Writing them as a locked partial
+        # update keeps a concurrent Settings save from being overwritten by
+        # a stale copy of the whole record.
+        onboarding_updates = {"tasks_opened": True}
         if enable:
-            prefs["tasks_enabled"] = True
-        _save_for_user(user, prefs)
+            onboarding_updates["tasks_enabled"] = True
+        prefs = await _update_off_loop(user, onboarding_updates)
         if user:
             await task_scheduler.ensure_defaults(user)
 
@@ -473,6 +480,14 @@ def setup_task_routes(task_scheduler) -> APIRouter:
         # uses subprocess.run(shell=True) and ssh_command / run_script run
         # arbitrary commands.
         _require_admin_for_task_action(user, req.task_type, req.action)
+        if req.model:
+            from src.model_policy import require_model_allowed_for_owner
+            require_model_allowed_for_owner(
+                user,
+                req.model,
+                auth_manager=getattr(getattr(request, "app", None), "state", None)
+                and getattr(request.app.state, "auth_manager", None),
+            )
         if req.trigger_type == "schedule" and not req.schedule:
             raise HTTPException(400, "Schedule is required for schedule-triggered tasks")
         if req.trigger_type == "schedule" and req.schedule == "cron" and not req.cron_expression:
@@ -589,7 +604,7 @@ def setup_task_routes(task_scheduler) -> APIRouter:
     @router.get("/notification-logs")
     async def get_notification_logs(request: Request, limit: int = 200):
         """Return persisted task notifications without consuming them."""
-        user = _owner(request)
+        user = _notification_owner(request)
         if not user:
             return {"notifications": []}
         limit = max(1, min(int(limit or 200), 1000))
@@ -617,7 +632,7 @@ def setup_task_routes(task_scheduler) -> APIRouter:
     @router.post("/notification-logs")
     async def create_notification_log(request: Request):
         """Persist an in-app toast so Settings can show notification history."""
-        user = _owner(request)
+        user = _notification_owner(request)
         if not user:
             raise HTTPException(401, "Authentication required")
         body = await request.json()
@@ -673,7 +688,21 @@ def setup_task_routes(task_scheduler) -> APIRouter:
         try:
             for table in tables:
                 try:
-                    if table == "email_tags" and user:
+                    if table == "email_calendar_extractions":
+                        # Settlements represent side effects, not disposable
+                        # inference cache. Clearing them would replay effects.
+                        owner_clause, owner_params = _email_cache_owner_clause(user) if user else ("1=1", ())
+                        before = conn.execute(
+                            f"SELECT COUNT(*) FROM email_calendar_extractions "
+                            f"WHERE ({owner_clause}) AND settlement_json IS NULL",
+                            owner_params,
+                        ).fetchone()[0]
+                        conn.execute(
+                            f"DELETE FROM email_calendar_extractions "
+                            f"WHERE ({owner_clause}) AND settlement_json IS NULL",
+                            owner_params,
+                        )
+                    elif table == "email_tags" and user:
                         before = conn.execute(
                             "SELECT COUNT(*) FROM email_tags WHERE owner = ? OR owner = ''",
                             (user,),
@@ -760,6 +789,14 @@ def setup_task_routes(task_scheduler) -> APIRouter:
             if req.output_target is not None:
                 task.output_target = req.output_target
             if req.model is not None:
+                if req.model:
+                    from src.model_policy import require_model_allowed_for_owner
+                    require_model_allowed_for_owner(
+                        user,
+                        req.model,
+                        auth_manager=getattr(getattr(request, "app", None), "state", None)
+                        and getattr(request.app.state, "auth_manager", None),
+                    )
                 task.model = req.model or None
             if req.endpoint_url is not None:
                 try:

@@ -10,11 +10,13 @@ behave exactly as before.
 
 import asyncio
 import json
+import sqlite3
 import sys
 import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 import routes.chat_helpers as chat_helpers
@@ -281,13 +283,25 @@ class _EmptyQuery:
     def first(self):
         return None
 
+    def all(self):
+        return []
+
 
 class _EmptyDb:
+    _conn = None
+
     def query(self, *args, **kwargs):
         return _EmptyQuery()
 
+    def connection(self):
+        if self._conn is None:
+            self._conn = sqlite3.connect(":memory:")
+        return SimpleNamespace(connection=self._conn)
+
     def close(self):
-        return None
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
 
 
 class _StreamRequest:
@@ -361,12 +375,12 @@ def _chat_stream_endpoint(monkeypatch, model, message, captured):
     monkeypatch.setattr(chat_routes, "_enforce_chat_privileges", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_routes, "resolve_session_auth", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_routes, "get_session_mode", lambda session_id: "chat")
-    monkeypatch.setattr(chat_routes, "set_session_mode", lambda session_id, mode: modes.append(mode))
+    monkeypatch.setattr(chat_routes, "set_session_mode", lambda session_id, mode, **kwargs: modes.append(mode))
     monkeypatch.setattr(chat_routes, "build_chat_context", fake_build_context)
     monkeypatch.setattr(chat_routes, "SessionLocal", _EmptyDb)
     monkeypatch.setattr(chat_routes, "_is_image_generation_session", lambda *args, **kwargs: False)
     monkeypatch.setattr(chat_routes, "stream_llm_with_fallback", fake_chat_stream)
-    monkeypatch.setattr(chat_routes, "stream_agent_loop", fake_agent_stream)
+    monkeypatch.setattr("src.agent_runtime.canonical_adapter.stream_application_turn", fake_agent_stream)
     monkeypatch.setattr(chat_routes, "save_assistant_response", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_routes, "run_post_response_tasks", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_routes, "estimate_tokens", lambda messages: 10)
@@ -416,6 +430,37 @@ async def test_passthrough_chat_never_enters_agent_mode(monkeypatch, hugo_patter
     assert captured["modes"] == ["chat"]
 
 
+def _force_plan_policy(monkeypatch):
+    from src.agent_runtime import execution_policy
+
+    monkeypatch.setattr(
+        execution_policy, "session_policy",
+        lambda owner, session_id: execution_policy.PolicyState(execution_policy.PolicyMode.PLAN),
+    )
+
+
+def _bind_note_scope(monkeypatch):
+    from core.note_agent_scope import NoteEditScope
+
+    monkeypatch.setattr(
+        chat_routes, "load_note_edit_scope",
+        lambda db, session_id, owner: NoteEditScope(session_id=str(session_id), note_id="note-1"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("escalate", [_force_plan_policy, _bind_note_scope])
+@pytest.mark.parametrize(("model", "path"), [(HUGO, "chat"), (OTHER, "agent")])
+async def test_session_policy_and_note_scope_never_move_a_passthrough_chat(
+    monkeypatch, hugo_patterns, escalate, model, path,
+):
+    escalate(monkeypatch)
+    captured = await _run_stream(monkeypatch, model, {"mode": "chat"}, "Was steht heute an?")
+
+    assert captured["path"] == path
+    assert captured["agent_mode"] is (path == "agent")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("form", "message"), AGENT_TRIGGERS)
 async def test_other_model_still_enters_agent_mode(monkeypatch, hugo_patterns, form, message):
@@ -442,6 +487,8 @@ class _ActiveDocDb(_EmptyDb):
 
 @pytest.mark.asyncio
 async def test_active_document_edit_wording_keeps_passthrough_in_chat(monkeypatch, hugo_patterns):
+    # The fake DB answers every query with the document, the note scope included.
+    monkeypatch.setattr(chat_routes, "load_note_edit_scope", lambda *args: None)
     # Upstream escalates "edit"-style wording on an active document into agent
     # mode after the passthrough guard has run; a passthrough chat must not.
     captured = {}
@@ -600,7 +647,7 @@ def _post_response_jobs(monkeypatch, model):
 
     queued = []
 
-    def fake_spawn(coro):
+    def fake_spawn(coro, **kwargs):
         queued.append(coro)
         coro.close()
 
@@ -610,9 +657,6 @@ def _post_response_jobs(monkeypatch, model):
 
     def fake_runner(session_id, jobs, max_wait_s=120.0):
         names.extend(name for name, _ in jobs)
-        for _, job in jobs:
-            job.close()
-
         async def _noop():
             return None
 
@@ -664,7 +708,7 @@ class _FakeStreamCtx:
         self._headers = headers
 
     async def __aenter__(self):
-        self._captured.append(dict(self._headers or {}))
+        self._captured.append(httpx.Headers(self._headers or {}))
         return _FakeStreamResp()
 
     async def __aexit__(self, *args):
@@ -723,7 +767,7 @@ class _SilentStreamResp(_FakeStreamResp):
 
 class _SilentStreamCtx(_FakeStreamCtx):
     async def __aenter__(self):
-        self._captured.append(dict(self._headers or {}))
+        self._captured.append(httpx.Headers(self._headers or {}))
         return _SilentStreamResp()
 
 
@@ -782,6 +826,7 @@ def _call_headers(monkeypatch, model, session_id, caller_headers):
         captured.append(dict(headers))
         return _FakeResponse()
 
+    monkeypatch.setattr(llm_core, "get_context_length", lambda *args, **kwargs: 8192)
     monkeypatch.setattr(llm_core, "httpx_post_kimi_aware_async", fake_post)
     monkeypatch.setattr(llm_core, "_get_http_client", lambda: None)
     monkeypatch.setattr(llm_core, "_is_host_dead", lambda url: False)
