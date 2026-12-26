@@ -168,6 +168,12 @@ RUN mkdir -p data logs services/cache/search
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
+# uvicorn closes idle connections after 5 s by default. A browser that reuses a
+# connection in that moment gets a network error for its POST and does not
+# retry it, so the message is lost. Keep idle connections open well past the
+# web UI's polling interval instead.
+ENV UVICORN_TIMEOUT_KEEP_ALIVE=75
+
 EXPOSE 7000
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
