@@ -265,6 +265,16 @@ export function buildEditRequest(state, prefs = {}) {
 export function buildCostRequest(state, characterImageCount = 0) {
   const refCount = _mediaReferences(state.references).filter(r => r.role === 'reference').length
     + (characterImageCount || 0);
+  if (state.videoMode === 'edit' && state.sourceId) {
+    // Priced by the length of the source; the same settings buildEditRequest sends.
+    return {
+      model: state.model,
+      operation: 'edit_video',
+      source_video_id: state.sourceId,
+      aspect_ratio: state.aspectRatio || null,
+      reference_image_count: refCount,
+    };
+  }
   return {
     model: state.model,
     duration: state.duration !== null && state.duration !== undefined && state.duration !== '' ? Number(state.duration) : null,

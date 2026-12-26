@@ -244,8 +244,9 @@ def video_cost_ceiling(
     references = [r for r in payload.get("input_references") or [] if r.get("type") != "video_url"]
     images = len(references) + len(payload.get("frame_images") or [])
     resolution = str(payload.get("resolution") or "").strip().lower() or None
-    if payload.get("task") == "edit" and not payload.get("duration"):
-        duration = source_duration  # an edit keeps the length of its source
+    if payload.get("task") == "edit":
+        # An edit keeps the length of its source, whatever duration was asked for.
+        duration = max(payload.get("duration") or 0, source_duration) if source_duration else None
     elif supported_durations:
         # The provider makes nothing shorter than its shortest length.
         duration = max(payload.get("duration") or max(supported_durations), min(supported_durations))

@@ -92,6 +92,8 @@ async def _fetch_video_model_constraints() -> Dict[str, Any]:
                     "allowed_passthrough_parameters": m.get("allowed_passthrough_parameters", []),
                     "supported_parameters": m.get("supported_parameters", []),
                     "supported_tasks": m.get("supported_tasks"),
+                    "input_modalities": m.get("input_modalities"),
+                    "required_input_modalities": m.get("required_input_modalities"),
                 }
             _video_constraints_cache = cache
             _video_constraints_cache_time = time.time()
@@ -369,6 +371,11 @@ def supports_video_editing(constraints: Dict[str, Any]) -> bool:
     tasks = constraints.get("supported_tasks")
     if isinstance(tasks, list):
         return "edit" in tasks
+    # Without tasks a model only generates, unless it cannot work without a
+    # video at all. A description that mentions editing is not enough.
+    needs = constraints.get("required_input_modalities")
+    if isinstance(needs, list) and "video" not in needs:
+        return False
 
     desc = str(constraints.get("description", "")).lower()
     

@@ -9,10 +9,11 @@ stored; a request that cannot work is refused before it costs anything.
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import routes.studio.studio_ffmpeg as ff
-from routes.studio.studio_preprocess import _find_nearest_duration
+from routes.studio.studio_preprocess import _find_nearest_str
 from routes.studio.studio_requests import StudioError
 
 # Keeps length, shape and resolution of the source and refuses every setting.
@@ -21,6 +22,9 @@ _XAI, _XAI_MAX_SECONDS = "x-ai/", 8.7
 _OMNI = "google/gemini-omni"
 _MUSE, _MUSE_MAX_SECONDS = "meta/muse-video", 30.0
 _MUSE_SIZES = ((1280, 720), (720, 1280), (960, 720), (720, 960), (720, 720), (1680, 720))
+
+# Clips made at a whole number of seconds come out a few frames longer.
+_TOLERANCE = 0.2
 
 # Request field -> the constraint that says whether the model takes it.
 _SETTINGS = {
@@ -50,7 +54,13 @@ def edit_parameters(
 
     ignored = []
     for name, value in chosen.items():
-        if constraints.get(_SETTINGS[name]):
+        allowed = constraints.get(_SETTINGS[name])
+        if name == "duration" and allowed:
+            # Never bent to the nearest length: that would be another order.
+            value = int(value) if value in allowed else None
+        elif isinstance(allowed, list):
+            value = _find_nearest_str(value, allowed)
+        if allowed and value is not None:
             params[name] = value
         else:
             ignored.append(name)
@@ -62,14 +72,20 @@ def edit_parameters(
         if "duration" not in params:
             if not source_duration:
                 raise _refuse("The length of the source video is unknown; this model needs a duration.")
-            seconds = max(1, round(source_duration))
-            params["duration"] = _find_nearest_duration(seconds, lengths) if lengths else seconds
+            # Rounded up, or the end of the source would be cut off.
+            seconds = max(1, math.ceil(source_duration - _TOLERANCE))
+            params["duration"] = min((n for n in lengths if n >= seconds), default=max(lengths, default=seconds))
     return params, ignored
 
 
+def refuse_unusable_images(model: str, constraints: Dict[str, Any], images: int) -> None:
+    kinds = constraints.get("input_modalities")
+    if images and isinstance(kinds, list) and "image" not in {k.get("type") for k in kinds if isinstance(k, dict)}:
+        raise _refuse(f"{model} takes no reference images or characters when it edits a video.")
+
+
 def _check_length(seconds: Optional[float], most: float, model: str) -> None:
-    # Clips made at a whole number of seconds come out a few frames longer.
-    if seconds and seconds > most + 0.2:
+    if seconds and seconds > most + _TOLERANCE:
         raise _refuse(f"{model} edits videos of up to {most:g} s; this one has {seconds:.1f} s.")
 
 
@@ -93,6 +109,7 @@ def conversion_command(info: Dict[str, Any], source: str, output: str) -> List[s
     return [
         "ffmpeg", "-nostdin", "-y", *ff.INPUT_GUARD, "-i", source, "-map", "0:v:0", "-map", "0:a:0?",
         "-vf", f"scale={width}:{height},setsar=1,fps=24", "-video_track_timescale", "24000",
+        "-t", f"{_MUSE_MAX_SECONDS:g}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", output,
     ]

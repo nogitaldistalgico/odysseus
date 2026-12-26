@@ -36,7 +36,9 @@ from routes.studio.studio_preprocess import (
 from routes.studio.studio_ffmpeg import (
     get_video_info, extract_last_frame, extract_frame_at, concatenate_videos, is_ffmpeg_available,
 )
-from routes.studio.studio_video_edit import conversion_command, edit_parameters, needs_conversion
+from routes.studio.studio_video_edit import (
+    conversion_command, edit_parameters, needs_conversion, refuse_unusable_images,
+)
 from src.s3_utils import upload_video_and_get_presigned_url
 import mimetypes
 
@@ -468,6 +470,8 @@ async def _fetch_studio_models():
                             "description": m.get("description", ""),
                             "supported_parameters": m.get("supported_parameters", []),
                             "supported_tasks": m.get("supported_tasks"),
+                            "input_modalities": m.get("input_modalities"),
+                            "required_input_modalities": m.get("required_input_modalities"),
                             "allowed_passthrough_parameters": m.get("allowed_passthrough_parameters", []),
                         }
 
@@ -661,7 +665,10 @@ async def _estimate_video_edit(user, req: CostEstimateRequest) -> Dict[str, Any]
     finally:
         db.close()
     constraints = await get_model_constraints(req.model)
+    if not supports_video_editing(constraints):
+        raise HTTPException(400, f"Model '{req.model}' does not support video editing.")
     params, _ = edit_parameters(req.model, constraints, req.model_dump(), seconds)
+    refuse_unusable_images(req.model, constraints, max(0, req.reference_image_count))
     payload = validate_payload_params({
         **params, "input_references": [{"type": "video_url"}] + [{"type": "image_url"}] * max(0, req.reference_image_count),
     }, constraints)
@@ -2611,6 +2618,8 @@ async def _edit_video(user, req: VideoEditRequest):
             )
         source_seconds = await _source_seconds(source, source_path)
         edit_params, ignored = edit_parameters(target_model, constraints, req.model_dump(), source_seconds)
+        refuse_unusable_images(target_model, constraints, len(req.character_ids or []) + len([
+            r for r in req.media_references or [] if r.id and r.role == MediaReferenceRole.REFERENCE]))
 
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -2622,7 +2631,7 @@ async def _edit_video(user, req: VideoEditRequest):
         if req.media_references:
             for m_ref in req.media_references:
                 if m_ref.id and m_ref.role == MediaReferenceRole.REFERENCE:
-                    url = await _get_preprocessed_s3_url(m_ref.id, constraints, expiration=300, owner=user)
+                    url = await _get_preprocessed_s3_url(m_ref.id, constraints, expiration=1800, owner=user)
                     refs.append({
                         "type": "image_url",
                         "image_url": {"url": url}

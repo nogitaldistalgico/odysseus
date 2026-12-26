@@ -40,14 +40,17 @@ MODELS = {
     GROK: {"supported_tasks": TASKS, "supported_durations": list(range(1, 16)), "generate_audio": True,
            "supported_resolutions": ["480p", "720p"], "supported_aspect_ratios": ["16:9"],
            "pricing_skus": {"cents_per_video_output_second_480p": "5", "cents_per_video_output_second_720p": "7"}},
-    FLUX: {"supported_tasks": ["edit"], "supported_durations": None, "supported_resolutions": None,
+    FLUX: {"supported_tasks": ["edit"], "input_modalities": [{"type": "text"}, {"type": "video"}], "supported_durations": None, "supported_resolutions": None,
            "supported_aspect_ratios": None, "generate_audio": False, "pricing_skus": {"cents_per_second_output": "3"}},
     ALEPH: {"supported_tasks": None, "supported_durations": None, "supported_resolutions": None,
             "supported_aspect_ratios": ["16:9", "1:1"], "generate_audio": False, "supported_parameters": [],
             "allowed_passthrough_parameters": ["keyframes"],
+            "required_input_modalities": ["video"],
             "description": "Runway Aleph 2.0 is an in-context video editing model from Runway.",
             "pricing_skus": {"cents_per_second_output": "28", "minimum_cents_per_generation": "56"}},
     "acme/generate-only": {"supported_tasks": ["generate"], "description": "Also good at video editing, says the text."},
+    "acme/says-nothing": {"supported_tasks": None, "required_input_modalities": ["text"],
+                          "description": "Also good at video editing, says the text."},
 }
 ALL = {"duration": 5, "resolution": "720p", "aspect_ratio": "16:9", "generate_audio": False}
 
@@ -127,6 +130,7 @@ async def _edit(model, **fields):
 
 @pytest.mark.parametrize(("model", "able"), [
     (OMNI, True), (WAN, True), (MUSE, True), (GROK, True), (FLUX, True), (ALEPH, True), ("acme/generate-only", False),
+    ("acme/says-nothing", False),
 ])
 def test_who_can_edit_is_read_from_the_catalogue(model, able):
     assert supports_video_editing({"supported_parameters": [], **MODELS[model]}) is able
@@ -138,6 +142,9 @@ def test_who_can_edit_is_read_from_the_catalogue(model, able):
     (OMNI, ALL, ALL, []),
     # xAI refuses every setting.
     (GROK, ALL, {}, ["duration", "resolution", "aspect_ratio", "generate_audio"]),
+    # A value the model does not list is reported, never bent into another one.
+    (OMNI, {"aspect_ratio": "1:1", "duration": 45, "resolution": "4k"}, {"duration": 6, "resolution": "4K"},
+     ["duration", "aspect_ratio"]),
     (WAN, {}, {}, []),
     (WAN, {"resolution": "720p"}, {"resolution": "720p"}, []),
     (FLUX, ALL, {}, ["duration", "resolution", "aspect_ratio", "generate_audio"]),
@@ -150,6 +157,30 @@ async def test_each_provider_gets_what_it_takes(studio, model, chosen, settings,
     assert payload["input_references"] == [
         {"type": "video_url", "video_url": {"url": "https://s3.example/studio_export_stv_six.mp4"}}]
     assert media["ignored_parameters"] == ignored and media["source_media_id"] == "stv_six"
+
+
+@pytest.mark.parametrize(("seconds", "asked"), [(6.0, 6), (6.1, 6), (6.4, 7), (1.0, 3), (15.1, 15)])
+def test_omni_is_never_asked_for_less_than_the_source(seconds, asked):
+    assert ve.edit_parameters(OMNI, MODELS[OMNI], {}, seconds)[0]["duration"] == asked
+
+
+async def test_images_a_model_cannot_take_are_refused_before_paying(studio):
+    refs = [{"id": "st_ref"}]
+    refused = _body(await _edit(FLUX, media_references=refs, client_request_id="edit-00009"))
+    assert refused["error_code"] == "invalid_request" and studio.posts == studio.uploads == []
+
+
+async def test_a_shorter_duration_does_not_lower_the_ceiling(studio):
+    # Editing keeps the length of the source: six seconds are made and billed.
+    refused = _body(await _edit(WAN, duration=2, resolution="720p", max_cost_usd=0.9))
+    assert refused["error_code"] == "cost_limit" and studio.posts == []
+
+
+async def test_only_models_that_can_edit_are_priced(studio):
+    with pytest.raises(HTTPException) as exc:
+        await sr.estimate_cost(_request(), sr.CostEstimateRequest(
+            model="acme/generate-only", operation="edit_video", source_video_id="stv_six"))
+    assert exc.value.status_code == 400
 
 
 async def test_aleph_is_asked_the_way_it_always_was(studio):
@@ -174,6 +205,7 @@ async def test_a_source_that_is_too_long_costs_nothing(studio, model):
 async def test_muse_gets_a_converted_copy(studio):
     await _edit(MUSE)
     (command,) = studio.commands
+    assert command[command.index("-t") + 1] == "30"
     assert "scale=1280:720,setsar=1,fps=24" in command and command[-1].endswith("source.mp4")
     assert studio.uploads[0][0] == "studio_export_stv_six_24fps.mp4"
     studio.code = 1

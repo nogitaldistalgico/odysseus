@@ -130,3 +130,14 @@ def test_validate_composer_blocks_missing_source():
     ]));
     """
     assert _run(body) == ["Write a prompt first.", "Choose a source video to extend.", None]
+
+
+def test_an_edit_is_priced_by_its_source():
+    body = """
+      const state = { videoMode: 'edit', sourceId: 'stv_1', model: 'm/x', duration: 8, aspectRatio: '', references: [] };
+      console.log(JSON.stringify([buildCostRequest(state, 2), buildCostRequest({ ...state, videoMode: 'generate' }).operation ?? null]));
+    """
+    assert _run(body) == [{
+        "model": "m/x", "operation": "edit_video", "source_video_id": "stv_1",
+        "aspect_ratio": None, "reference_image_count": 2,
+    }, None]
