@@ -243,13 +243,20 @@ def video_cost_ceiling(
     references = [r for r in payload.get("input_references") or [] if r.get("type") != "video_url"]
     images = len(references) + len(payload.get("frame_images") or [])
     resolution = str(payload.get("resolution") or "").strip().lower() or None
-    duration = payload.get("duration") or (source_duration if has_video and not supported_durations else None)
-    duration = duration or max(supported_durations or [0])
+    if supported_durations:
+        # The provider makes nothing shorter than its shortest length.
+        duration = max(payload.get("duration") or max(supported_durations), min(supported_durations))
+    elif has_video and source_duration:
+        duration = max(payload.get("duration") or 0, source_duration)
+    else:
+        # Without a list nobody says whether the requested length is taken.
+        duration = None
     if not duration:
         return unknown("the length of the video is not known up front")
 
     skip = []
-    if not (references or has_video):
+    # Whether a start image is billed as a reference is not published.
+    if not (images or has_video):
         skip.append("reference")
     if not has_video:
         skip.append("video_continuation")
@@ -292,6 +299,8 @@ _IMAGE_TOKENS = {
 }
 # Tokens one reference image costs at the default media resolution, same source.
 _REFERENCE_TOKENS = {"google/gemini-nano-banana-3": 1120}
+# Google's example thinks for about 550 tokens.
+_THINKING_ALLOWANCE = 1000
 _DEFAULT_IMAGE_RESOLUTION = {"google/gemini-nano-banana-3": "1k"}
 _QUALITIES = {"low", "medium", "high"}
 
@@ -342,8 +351,10 @@ def _image_unit_price(entries: list, resolution: Optional[str], quality: Optiona
     if not matches and base:
         # The plain price is the default size. A larger one without its own
         # entry is unknown as soon as the model prices sizes separately.
+        opaque = [p for p in opaque if "resolution" in p[2]]
         sized = opaque or any(p[0][1] for p in labelled)
-        if resolution in (None, "1k") or not sized:
+        # With unlabelled steps ("high_resolution") the default size is open too.
+        if resolution == "1k" or (resolution is None and not opaque) or not sized:
             matches = base
     prices = {p[1] for p in matches}
     if len(prices) == 1:
@@ -352,7 +363,7 @@ def _image_unit_price(entries: list, resolution: Optional[str], quality: Optiona
 
 
 def _estimate_image_endpoint(
-    entries: list, model: str, resolution, quality, references, outputs, prompt_token_usd,
+    entries: list, model: str, resolution, quality, references, outputs, prompt_token_usd, text_usd,
 ) -> Dict[str, Any]:
     out = [e for e in entries if e.get("billable") == "output_image"]
     units = {e.get("unit") for e in out if e.get("unit") != "request"}
@@ -371,12 +382,15 @@ def _estimate_image_endpoint(
         rate = _to_float(out[0].get("cost_usd"))
         if not tokens or rate is None:
             return _unknown("priced per token; no token count is available up front")
-        price, sku = tokens * rate, "token"
-        basis = f"{outputs} x {tokens} tokens"
+        price, sku = tokens * rate + text_usd, "token"
+        basis = f"{outputs} x {tokens} tokens" + (" + thinking" if text_usd else "")
     elif "megapixel" in units:
         return _unknown("priced per megapixel; the rounding is not published")
     else:
         return _unknown("no matching price for these parameters")
+    # Surcharges such as "high_thinking": whether they apply by default is not
+    # published, so they count.
+    price += sum(_to_float(e.get("cost_usd")) or 0 for e in out if e.get("unit") == "request")
     total = price * outputs
     if references > 0 and any(_split_variant(e.get("variant"))[2] for e in out if e.get("unit") == "image"):
         # e.g. "style_references": which references count as such is not published.
@@ -418,7 +432,7 @@ def _estimate_image_endpoint(
 def estimate_image_cost(
     endpoints: Optional[list], *, model: str, resolution: Optional[str] = None,
     quality: Optional[str] = None, reference_image_count: int = 0, output_count: int = 1,
-    prompt_token_usd: Any = None,
+    prompt_token_usd: Any = None, completion_token_usd: Any = None, prompt: str = "",
 ) -> Dict[str, Any]:
     """Estimate one image request in USD from a model's published endpoints.
 
@@ -427,10 +441,13 @@ def estimate_image_cost(
     """
     resolution = str(resolution).strip().lower() if resolution else None
     quality = str(quality).strip().lower() if quality and str(quality).lower() != "auto" else None
+    # Token-priced models also bill the prompt and their thinking.
+    text_usd = (len(prompt) * (_to_float(prompt_token_usd) or 0)
+                + _THINKING_ALLOWANCE * (_to_float(completion_token_usd) or 0))
     results = [
         _estimate_image_endpoint(
             ep.get("pricing") or [], model, resolution, quality,
-            max(0, reference_image_count), max(1, output_count), _to_float(prompt_token_usd),
+            max(0, reference_image_count), max(1, output_count), _to_float(prompt_token_usd), text_usd,
         )
         for ep in endpoints or [] if isinstance(ep, dict)
     ]

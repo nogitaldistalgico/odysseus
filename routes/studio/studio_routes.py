@@ -617,6 +617,7 @@ class CostEstimateRequest(BaseModel):
     output_count: int = Field(default=1, ge=1, le=10)
     # One of image-ops; resolution is then the size of the result.
     operation: Optional[Literal["inpaint", "upscale"]] = None
+    prompt: str = ""
 
 
 @router.post("/api/studio/estimate-cost")
@@ -643,7 +644,7 @@ async def _estimate(req: CostEstimateRequest) -> Dict[str, Any]:
         # The source always goes along, for an edit also its mask.
         inputs = 1 if req.operation == "upscale" else 2 + max(0, req.reference_image_count)
         return {
-            **google.estimate(req.operation, size, inputs),
+            **google.estimate(req.operation, size, inputs, req.prompt),
             "model": google.GOOGLE_MODEL_ID, "duration": None, "currency": "USD",
         }
 
@@ -660,6 +661,7 @@ async def _estimate(req: CostEstimateRequest) -> Dict[str, Any]:
             resolution=req.resolution, quality=req.quality,
             reference_image_count=req.reference_image_count, output_count=req.output_count,
             prompt_token_usd=(photo.get("pricing") or {}).get("prompt"),
+            completion_token_usd=(photo.get("pricing") or {}).get("completion"), prompt=req.prompt,
         )
         return {**result, "model": req.model, "duration": None, "currency": "USD"}
 
@@ -713,7 +715,7 @@ async def _openrouter_image_endpoints(model_id: str) -> Optional[list]:
 async def _estimate_photo_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     """The price of a finished OpenRouter image payload."""
     return await _estimate(CostEstimateRequest(
-        model=payload["model"], quality=payload.get("quality"),
+        model=payload["model"], quality=payload.get("quality"), prompt=payload["prompt"],
         resolution="custom" if payload.get("size") else payload.get("resolution"),
         reference_image_count=len(payload.get("input_references") or []),
     ))

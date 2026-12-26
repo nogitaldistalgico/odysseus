@@ -200,6 +200,7 @@ async def test_the_monthly_limit_covers_all_accounts(studio):
     ({"cost_usd": None, "estimated_cost_usd": 5.0, "job_status": "pending"}, 5.0),
     ({"cost_usd": None, "estimated_cost_usd": 5.0, "job_status": "failed", "error_code": "timeout"}, 5.0),
     ({"cost_usd": None, "estimated_cost_usd": 5.0, "job_status": "failed", "error_code": "rate_limited"}, 0.0),
+    ({"cost_usd": None, "estimated_cost_usd": 5.0, "job_status": "failed", "error_code": "content_blocked"}, 5.0),
     ({"created_at": datetime.utcnow() - timedelta(days=40)}, 0.0),
     ({"model": "google/gemini-nano-banana-3"}, 0.0),                                         # billed by OpenRouter
 ])

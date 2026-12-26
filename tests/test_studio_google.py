@@ -77,6 +77,15 @@ def test_unusable_edits_are_refused_before_paying(source, mask, prompt, word):
     assert word in _refused(lambda: g.build_inpaint(source, mask, prompt, []))
 
 
+def test_a_long_prompt_raises_the_price():
+    short, long = (g.build_inpaint(_png(), _mask(), "x" * n, []).cost["usd"] for n in (10, 20_000))
+    assert long - short == pytest.approx(0.03, abs=1e-3)
+
+
+def test_a_huge_mask_is_refused_before_decoding():
+    assert "megapixels" in _refused(lambda: g.build_inpaint(_png(), _mask((5000, 5000)), "x", []))
+
+
 def test_too_many_references_are_refused():
     assert "12" in _refused(lambda: g.build_inpaint(_png(), _mask(), "x", [_png((32, 32))] * 13))
 

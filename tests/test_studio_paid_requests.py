@@ -401,7 +401,9 @@ NANO = "google/gemini-nano-banana-3"
     ([_image(0.03), _image(0.06, "2k")], {"resolution": "4K"}, None),
     ([_image(0.01, "low_1k"), _image(0.02, "high_1k")], {"resolution": "1K"}, None),
     ([_image(0.01, "low_1k"), _image(0.02, "high_1k")], {"resolution": "1K", "quality": "high"}, 0.02),
-    ([_image(0.02), _image(0.035, "high_resolution")], {}, 0.02),
+    ([_image(0.02), _image(0.035, "high_resolution")], {}, None),
+    ([_image(0.02), _image(0.035, "high_resolution")], {"resolution": "1K"}, 0.02),
+    ([_image(0.03), _image(0.02, "high_thinking_surcharge", unit="request")], {}, 0.05),
     ([_image(0.02), _image(0.035, "high_resolution")], {"resolution": "2K"}, None),
     ([_image(0.03), _image(0.003, billable="input_image")], {"reference_image_count": 2}, 0.036),
     ([_image(0.1), _image(0.005, unit="request", billable="input_reference")], {"reference_image_count": 3}, 0.105),
@@ -422,6 +424,8 @@ def test_image_prices(pricing, args, usd):
     ({}, 0.0336), ({"resolution": "2K"}, 0.0504), ({"resolution": "4K"}, 0.1134), ({"resolution": "8K"}, 0.3402),
     ({"reference_image_count": 2, "prompt_token_usd": "0.0000015"}, 0.037),
     ({"reference_image_count": 2}, None),
+    ({"completion_token_usd": "0.0000075"}, 0.0411),                    # with thinking
+    ({"prompt_token_usd": "0.0000015", "prompt": "x" * 100_000}, 0.1836),
 ])
 def test_nano_banana_is_priced_from_documented_token_counts(args, usd):
     pricing = [_image(3e-05, unit="token")]
@@ -448,7 +452,9 @@ PICTURE, FILM = {"type": "image_url"}, {"type": "video_url"}
     (HEYGEN, {"duration": 10, "resolution": "480p", "input_references": [PICTURE] * 3}, None, 0.37),
     (WAN, {"duration": 5, "resolution": "720p", "input_video": {}, "input_references": [FILM]}, 6.0, 1.1),
     (WAN, {"duration": 5, "resolution": "720p", "input_video": {}}, None, None),
-    ({"cents_per_second_output": "28", "minimum_cents_per_generation": "56"}, {"duration": 1}, None, 0.56),
+    ({"cents_per_second_output": "28", "minimum_cents_per_generation": "56"}, {"duration": 1}, None, 1.12),
+    ({"cents_per_second_output": "5", "minimum_cents_per_generation": "56"}, {"duration": 4}, None, 0.56),
+    (HEYGEN, {"duration": 8, "resolution": "480p", "frame_images": [PICTURE]}, None, 0.24),
     ({"cents_per_second_output_low_720p": "10", "cents_per_second_output_high_720p": "12"},
      {"duration": 5, "resolution": "720p"}, None, 0.6),
     ({"video_tokens": "0.000007"}, {"duration": 5}, None, None),
@@ -458,6 +464,14 @@ PICTURE, FILM = {"type": "image_url"}, {"type": "video_url"}
 def test_the_most_a_video_can_cost(skus, payload, source, usd):
     result = video_cost_ceiling(skus, payload, supported_durations=[4, 6, 8], source_duration=source)
     assert result["usd"] == (None if usd is None else pytest.approx(usd)) and result["basis"]
+
+
+@pytest.mark.parametrize(("payload", "source", "usd"), [
+    ({"duration": 1}, None, None), ({"duration": -100}, None, None),
+    ({"input_video": {}}, 6.0, 0.6), ({"input_video": {}, "duration": 1}, 6.0, 0.6),
+])
+def test_a_length_the_model_never_listed_is_not_trusted(payload, source, usd):
+    assert video_cost_ceiling({"duration_seconds": "0.1"}, payload, source_duration=source)["usd"] == usd
 
 
 def test_an_open_price_names_the_published_span():

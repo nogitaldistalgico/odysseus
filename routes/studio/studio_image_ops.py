@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MONTHLY_LIMIT_USD = 10.0
 # Google asks for at least 300 s for large results.
+# Decoded images take hundreds of megabytes, so they are prepared one by one.
+_build_slot = asyncio.Semaphore(1)
 _TIMEOUT = httpx.Timeout(connect=30.0, read=600.0, write=120.0, pool=30.0)
 
 
@@ -37,7 +39,7 @@ class ImageOpRequest(PaidRequest):
     source_id: str
     # PNG, white is changed and black stays; any size in the source's shape.
     mask_id: Optional[str] = None
-    prompt: str = ""
+    prompt: str = Field(default="", max_length=20_000)
     reference_ids: List[str] = Field(default_factory=list, max_length=google.MAX_REFERENCES)
     image_size: Literal["2K", "4K", "8K"] = "2K"  # upscale only
     keep_unmasked: bool = True
@@ -62,7 +64,8 @@ def spent_this_month(db) -> float:
     """What Google's images cost this month (UTC), for all accounts together.
 
     Running orders count with their estimate, and so do failed ones that may
-    have been billed. Deleting an image does not give money back."""
+    have been billed; for a withheld image Google can charge the input, and
+    trying again and again must reach the limit too. Deleting an image does not give money back."""
     month = datetime.utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     rows = db.query(
         StudioMedia.job_status, StudioMedia.error_code,
@@ -72,7 +75,8 @@ def spent_this_month(db) -> float:
     ).group_by(StudioMedia.job_status, StudioMedia.error_code).all()
     return sum(
         usd or 0.0 for status, code, usd in rows
-        if status != "failed" or error_info(code)["outcome"] in (None, "unknown")
+        if status != "failed" or code in ("content_blocked", "no_image")
+        or error_info(code)["outcome"] in (None, "unknown")
     )
 
 
@@ -122,7 +126,8 @@ async def _image_op(user, req: ImageOpRequest) -> Dict[str, Any]:
                 400, f"Google API key not configured. Add an endpoint for {google.GOOGLE_HOST} in Settings -> Models.",
                 "not_configured",
             )
-        order = await asyncio.to_thread(_build, user, req)
+        async with _build_slot:
+            order = await asyncio.to_thread(_build, user, req)
 
         async def _estimate():
             return order.cost

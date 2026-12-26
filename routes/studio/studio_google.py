@@ -37,6 +37,7 @@ UPSCALE_SIDE = {"2K": 2048, "4K": 4096, "8K": 8192}
 MAX_REFERENCES = 12  # 14 images in all, and the source and its mask are two
 _EDIT_MAX_PIXELS = 2048 * 2048
 _UPSCALE_MAX_PIXELS = 8192 * 8192
+_MASK_MAX_PIXELS = 4096 * 4096
 _MIME = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 _BLOCKED = {
     "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "IMAGE_SAFETY",
@@ -52,12 +53,13 @@ class GoogleOrder(NamedTuple):
     mask: Any = None
 
 
-def estimate(operation: str, image_size: str, input_images: int) -> Dict[str, Any]:
+def estimate(operation: str, image_size: str, input_images: int, prompt: str = "") -> Dict[str, Any]:
     """USD for one order. Google publishes everything but the thinking length."""
     usd = IMAGE_TOKENS[image_size] * IMAGE_USD + input_images * INPUT_IMAGE_TOKENS * INPUT_USD
     basis = f"1 {image_size} image + {input_images} input images"
     if operation != "upscale":
-        usd += THINKING_ALLOWANCE * TEXT_USD
+        # One token per character is more than any language needs.
+        usd += THINKING_ALLOWANCE * TEXT_USD + len(prompt) * INPUT_USD
         basis += f" + {THINKING_ALLOWANCE} thinking tokens"
     return {"usd": round(usd, 4), "basis": basis, "sku": "token"}
 
@@ -119,7 +121,7 @@ def _is_opaque(image) -> bool:
 def _mask_for(data: bytes, size: Tuple[int, int]):
     """A black and white mask at the size of the source: white is changed."""
     from PIL import Image
-    mask, _, _ = _open(data, "mask", _UPSCALE_MAX_PIXELS)
+    mask, _, _ = _open(data, "mask", _MASK_MAX_PIXELS)
     ratio = (mask.width / mask.height) / (size[0] / size[1])
     if not 0.98 <= ratio <= 1.02:
         raise _refuse(f"The mask is {mask.width}x{mask.height} and does not have the shape of the source ({size[0]}x{size[1]}).")
@@ -158,7 +160,7 @@ def build_inpaint(source: bytes, mask: bytes, prompt: str, references: List[byte
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
         },
-        estimate("inpaint", size, 2 + len(references)), image, area,
+        estimate("inpaint", size, 2 + len(references), prompt), image, area,
     )
 
 
