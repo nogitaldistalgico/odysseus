@@ -5999,8 +5999,10 @@ async def stream_llm_with_fallback(candidates, messages, **kwargs):
                 if candidate_capability_recovery_factory is not None
                 else None
             ),
-            retry_degenerate_stream_once=retry_degenerate_stream_once,
-            retry_transient_precontent=len(cands) == 1,
+            # Fork: never resend a turn to a passthrough model (src/passthrough.py).
+            # The agent behind it may have acted on the first request already.
+            retry_degenerate_stream_once=retry_degenerate_stream_once and not is_passthrough_model(model),
+            retry_transient_precontent=len(cands) == 1 and not is_passthrough_model(model),
         )
         try:
             async for chunk in candidate_stream:

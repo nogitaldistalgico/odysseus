@@ -810,6 +810,32 @@ def test_silent_stream_of_other_model_is_still_replayed_once(monkeypatch, hugo_p
     assert len(captured) == 2
 
 
+@pytest.mark.parametrize(("model", "requests"), [(HUGO, 1), (OTHER, 2)])
+def test_failed_foreground_turn_is_not_retried_on_a_passthrough_model(
+    monkeypatch, hugo_patterns, model, requests,
+):
+    # A lone foreground route is retried once after a 502/503/504 without
+    # output. The passthrough agent may already have acted on the first one.
+    sent = []
+
+    async def failing_stream(url, model, messages, **kwargs):
+        sent.append(model)
+        yield 'event: error\ndata: {"error": "Read timeout", "status": 504}\n\n'
+
+    monkeypatch.setattr(llm_core, "stream_llm", failing_stream)
+    monkeypatch.setattr(llm_core.LLMConfig, "RETRY_DELAY", 0)
+    monkeypatch.setattr("src.model_context._query_context_length", lambda *args, **kwargs: 8192)
+
+    async def drain():
+        async for _ in llm_core.stream_llm_with_fallback(
+            [(HUGO_URL, model, {})], [{"role": "user", "content": "Mach das Licht an"}],
+        ):
+            pass
+
+    asyncio.run(drain())
+    assert sent == [model] * requests
+
+
 class _FakeResponse:
     is_success = True
     status_code = 200
