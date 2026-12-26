@@ -54,14 +54,18 @@ DEFAULTS = Catalogue()
 
 def read_catalogue(entry: Optional[Dict[str, Any]]) -> Catalogue:
     """The values of one entry of GET /api/studio/models."""
-    entry = entry or {}
-    prices, shapes = entry.get("pricing") or {}, (entry.get("supported_parameters") or {}).get("aspect_ratio") or {}
+    def _dict(value: Any) -> Dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    entry = _dict(entry)
+    prices, shapes = _dict(entry.get("pricing")), _dict(_dict(entry.get("supported_parameters")).get("aspect_ratio"))
 
     def _number(value: Any, default: float) -> float:
         try:
-            return float(value) if float(value) > 0 else default
+            number = float(value)
         except (TypeError, ValueError):
             return default
+        return number if math.isfinite(number) and number > 0 else default
     ratios = tuple(v for v in shapes.get("values") or [] if re.fullmatch(r"[1-9]\d*:[1-9]\d*", str(v)))
     return Catalogue(
         _number(prices.get("prompt"), DEFAULTS.input_usd),
@@ -98,6 +102,9 @@ def estimate(
 ) -> Dict[str, Any]:
     """The most one order should cost in USD. Google publishes every price but
     not how long the model thinks or how many layers it really returns."""
+    # Google sends the bill, not OpenRouter: a discount or a lower limit there
+    # must not lower what an order is allowed to cost here.
+    catalogue = Catalogue(*map(max, catalogue[:4], DEFAULTS[:4]), catalogue.aspect_ratios)
     # The model does not always keep to the number of layers: one spare.
     images = {"layers": layer_count + 1, "vectorize": _SVG_IMAGES}.get(operation, 1)
     text = {"upscale": 0, "layers": _LAYER_THINKING, "vectorize": catalogue.max_text_tokens}.get(

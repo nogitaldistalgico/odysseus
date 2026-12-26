@@ -20,7 +20,8 @@ from routes.studio.studio_requests import StudioError
 class _Rules(NamedTuple):
     settings: Tuple[str, ...] = ("duration", "resolution", "aspect_ratio", "generate_audio")
     max_source: Optional[float] = None      # seconds
-    max_segment: Optional[int] = None       # seconds added by one extension
+    min_source: float = 0.0
+    segment: Tuple[int, int] = (0, 10**6)   # shortest and longest extension, in seconds
     needs_duration: bool = False            # refuses an edit without one
     sizes: Tuple[Tuple[int, int], ...] = ()  # and exactly 24 pictures a second
 
@@ -28,7 +29,7 @@ class _Rules(NamedTuple):
 # (model prefix, task) -> what only the documentation says.
 _PROSE = {
     ("x-ai/", "edit"): _Rules(settings=(), max_source=8.7),
-    ("x-ai/", "extend"): _Rules(settings=("duration",), max_source=15.0, max_segment=10),
+    ("x-ai/", "extend"): _Rules(settings=("duration",), max_source=15.0, min_source=2.0, segment=(2, 10)),
     ("google/gemini-omni", "edit"): _Rules(needs_duration=True),
     ("meta/muse-video", None): _Rules(
         max_source=30.0,
@@ -82,11 +83,13 @@ def extend_parameters(
     """The same for continuing it. Only for models that list the task."""
     rules = _rules(model, "extend")
     _check_length(model, constraints, source_duration, rules.max_source)
+    if source_duration and source_duration < rules.min_source - _TOLERANCE:
+        raise _refuse(f"{model} extends videos from {rules.min_source:g} s; this one has {source_duration:.1f} s.")
+    lengths = [n for n in constraints.get("supported_durations") or [] if rules.segment[0] <= n <= rules.segment[1]]
+    if chosen.get("duration") is not None and lengths and chosen["duration"] not in lengths:
+        # Here the duration is the order itself, not a detail to leave out.
+        raise _refuse(f"{model} extends by {min(lengths)} to {max(lengths)} s, not by {chosen['duration']:g} s.")
     params, ignored = _settings(rules, constraints, chosen)
-    lengths = [n for n in constraints.get("supported_durations") or [] if n <= (rules.max_segment or n)]
-    if "duration" in params and params["duration"] not in lengths:
-        ignored.append("duration")
-        del params["duration"]
     if "duration" not in params and lengths:
         # Always said, so the price is known and the result can be told apart
         # from one that contains the source.

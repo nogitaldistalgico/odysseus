@@ -244,7 +244,13 @@ def video_cost_ceiling(
         r.get("type") == "video_url" for r in payload.get("input_references") or [])
     references = [r for r in payload.get("input_references") or [] if r.get("type") != "video_url"]
     images = len(references) + len(payload.get("frame_images") or [])
-    resolution = str(payload.get("resolution") or default_resolution or "").strip().lower() or None
+    resolution = str(payload.get("resolution") or "").strip().lower() or None
+    if resolution is None and default_resolution and not payload.get("task"):
+        # Only for a new video, an edit may keep what its source has, and only
+        # if exactly this size has a price.
+        default = str(default_resolution).strip().lower()
+        labels = {m.group(1) for m in map(_RESOLUTION_LABEL.search, skus) if m}
+        resolution = default if default in labels else None
     if payload.get("task") == "edit":
         # An edit keeps the length of its source, whatever duration was asked for.
         duration = max(payload.get("duration") or 0, source_duration) if source_duration else None

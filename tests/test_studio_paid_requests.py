@@ -479,6 +479,10 @@ def test_the_published_default_resolution_counts():
     args = dict(supported_durations=[4])
     assert video_cost_ceiling(skus, {"duration": 4}, **args)["usd"] == pytest.approx(0.8)
     assert video_cost_ceiling(skus, {"duration": 4}, default_resolution="720p", **args)["usd"] == pytest.approx(0.4)
+    # An edit may keep the size of its source, and a size without a price says nothing.
+    edit = {"task": "edit"}
+    assert video_cost_ceiling(skus, edit, default_resolution="720p", source_duration=4)["usd"] == pytest.approx(0.8)
+    assert video_cost_ceiling(skus, {"duration": 4}, default_resolution="1K", **args)["usd"] == pytest.approx(0.8)
 
 
 def test_an_extension_may_bill_its_source_too():

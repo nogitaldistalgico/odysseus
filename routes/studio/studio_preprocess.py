@@ -447,8 +447,9 @@ def supports_character_reference(constraints: Dict[str, Any]) -> bool:
     support character reference via injected reference images. We also check known
     series and keywords as a fallback.
     """
-    if publishes_inputs(constraints):
-        return input_modality(constraints, "image") is not None
+    published = takes_reference_images(constraints)
+    if published is not None:
+        return published
 
     arch = constraints.get("architecture", {})
     input_mods = arch.get("input_modalities") or []

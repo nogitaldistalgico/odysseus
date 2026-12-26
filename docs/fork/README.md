@@ -105,7 +105,7 @@ Fest im Code steht nur, was der Katalog nicht hergibt: die Regeln in `_PROSE` (`
 - Regeln der Anbieter sind eingebaut: Gemini Omni bekommt immer eine Dauer, xAI nie eine Einstellung, Muse eine auf 24 Bilder pro Sekunde und feste Maße umgerechnete Kopie. Zu lange Vorlagen werden vor dem Bezahlen abgewiesen.
 - Preis vorab: `estimate-cost` mit `operation: "edit_video"`, `source_video_id` und den Einstellungen.
 - `supported_tasks` steht je Videomodell in `/api/studio/models`.
-- `extend-video` mit `use_real_continuation` schickt Modellen, die `extend` in `supported_tasks` führen, diese Aufgabe samt Dauer. Enthält das Ergebnis die Vorlage schon, wird sie nicht noch einmal davorgesetzt.
+- `extend-video` mit `use_real_continuation` schickt Modellen, die `extend` in `supported_tasks` führen, diese Aufgabe samt Dauer. Enthält das Ergebnis die Vorlage schon, wird sie nicht noch einmal davorgesetzt. Eine Dauer, die das Modell nicht anbietet, ergibt 422. Preis vorab: `operation: "extend_video"`.
 
 Tests: `tests/test_studio_video_edit.py`.
 

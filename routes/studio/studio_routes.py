@@ -622,8 +622,8 @@ class CostEstimateRequest(BaseModel):
     quality: Optional[str] = None
     output_count: int = Field(default=1, ge=1, le=10)
     # One of image-ops; resolution is then the size of the result.
-    operation: Optional[Literal["inpaint", "upscale", "cutout", "layers", "vectorize", "edit_video"]] = None
-    source_video_id: Optional[str] = None  # edit_video: its length decides the price
+    operation: Optional[Literal["inpaint", "upscale", "cutout", "layers", "vectorize", "edit_video", "extend_video"]] = None
+    source_video_id: Optional[str] = None  # edit_video, extend_video: its length counts
     layer_count: int = Field(default=4, ge=3, le=6)
     prompt: str = ""
 
@@ -638,8 +638,8 @@ async def estimate_cost(request: Request, req: CostEstimateRequest):
     rather than a guessed figure.
     """
     user = require_studio_privilege(request)
-    if req.operation == "edit_video":
-        return await _estimate_video_edit(user, req)
+    if req.operation in ("edit_video", "extend_video"):
+        return await _estimate_source_video(user, req)
     return await _estimate(req)
 
 
@@ -648,12 +648,12 @@ async def _google_catalogue():
     return google.read_catalogue(await _openrouter_photo_entry(google.CATALOGUE_ID))
 
 
-async def _estimate_video_edit(user, req: CostEstimateRequest) -> Dict[str, Any]:
-    """The most editing this video with these settings can cost."""
+async def _estimate_source_video(user, req: CostEstimateRequest) -> Dict[str, Any]:
+    """The most editing or really continuing this video can cost."""
     from routes.studio.studio_pricing import video_cost_ceiling
 
     if not req.source_video_id:
-        raise HTTPException(422, "source_video_id is required to price an edit")
+        raise HTTPException(422, "source_video_id is required to price this")
     db = SessionLocal()
     try:
         source, path = _source_video(db, req.source_video_id, user)
@@ -661,9 +661,15 @@ async def _estimate_video_edit(user, req: CostEstimateRequest) -> Dict[str, Any]
     finally:
         db.close()
     constraints = await get_model_constraints(req.model)
-    if not supports_video_editing(constraints):
-        raise HTTPException(400, f"Model '{req.model}' does not support video editing.")
-    params, _ = edit_parameters(req.model, constraints, req.model_dump(), seconds)
+    editing = req.operation == "edit_video"
+    if not (supports_video_editing if editing else supports_real_continuation)(constraints):
+        raise HTTPException(400, f"Model '{req.model}' cannot {'edit' if editing else 'continue'} videos.")
+    if editing:
+        params, _ = edit_parameters(req.model, constraints, req.model_dump(), seconds)
+    elif "extend" in (constraints.get("supported_tasks") or []):
+        params, _ = extend_parameters(req.model, constraints, req.model_dump(), seconds)
+    else:
+        params = {k: v for k in ("duration", "resolution", "generate_audio") if (v := getattr(req, k)) is not None}
     refuse_unusable_images(req.model, constraints, max(0, req.reference_image_count))
     payload = validate_payload_params({
         **params, "input_references": [{"type": "video_url"}] + [{"type": "image_url"}] * max(0, req.reference_image_count),
@@ -694,9 +700,10 @@ def _source_video(db, media_id: str, user) -> tuple:
 
 
 async def _source_seconds(source: StudioMedia, path: str) -> Optional[float]:
-    if source.duration:
-        return source.duration
-    return (await get_video_info(path)).get("duration") if is_ffmpeg_available() else None
+    if not source.duration and is_ffmpeg_available():
+        # Kept, so the finished extension can be compared with it.
+        source.duration = (await get_video_info(path)).get("duration")
+    return source.duration
 
 
 async def _estimate(req: CostEstimateRequest) -> Dict[str, Any]:
@@ -2550,7 +2557,9 @@ async def _extend_video(user, req: VideoExtendRequest):
                 new_media.file_size = os.path.getsize(filepath)
 
                 # Concatenate if requested and sync-completed
-                if req.concatenate:
+                joined = req.use_real_continuation and is_ffmpeg_available() and already_joined(
+                    (await get_video_info(filepath)).get("duration"), source_seconds, new_media.duration)
+                if req.concatenate and not joined:
                     try:
                         concat_id = f"stv_{uuid.uuid4().hex[:12]}"
                         concat_filename = f"{concat_id}.mp4"

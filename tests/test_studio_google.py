@@ -205,7 +205,15 @@ def test_prices_and_shapes_come_from_the_catalogue():
     assert g.build_upscale(_png(), "4K", live).cost["usd"] == pytest.approx(3780 * 6e-5 + 1120 * 2e-6, abs=1e-4)
 
 
-@pytest.mark.parametrize("entry", [None, {}, {"pricing": {"prompt": "0", "completion": None, "image_output": "x"}}])
+def test_a_discount_elsewhere_does_not_lower_the_ceiling():
+    cheap = g.Catalogue(1e-9, 1e-9, 1e-9, 10, g.DEFAULTS.aspect_ratios)
+    assert g.estimate("vectorize", "2K", 1, catalogue=cheap) == g.estimate("vectorize", "2K", 1)
+
+
+@pytest.mark.parametrize("entry", [
+    None, {}, [], {"pricing": {"prompt": "0", "completion": None, "image_output": "x"}},
+    {"pricing": {"prompt": "inf"}, "supported_parameters": ["seed"], "max_output_tokens": "nan"},
+])
 def test_without_a_catalogue_the_last_known_values_count(entry):
     # A missing price must never read as free.
     assert g.read_catalogue(entry) == g.DEFAULTS

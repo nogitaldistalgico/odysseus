@@ -191,7 +191,7 @@ async def _extend(model, **fields):
 @pytest.mark.parametrize(("model", "chosen", "settings", "ignored"), [
     (WAN, {}, {"duration": 5}, []),
     (OMNI, {"duration": 4, "resolution": "720p"}, {"duration": 4, "resolution": "720p"}, []),
-    (GROK, {"duration": 12, "resolution": "720p"}, {"duration": 5}, ["resolution", "duration"]),
+    (GROK, {"duration": 10, "resolution": "720p"}, {"duration": 10}, ["resolution"]),
 ])
 async def test_a_real_continuation_names_its_task(studio, model, chosen, settings, ignored):
     media = await _extend(model, **chosen)
@@ -200,6 +200,22 @@ async def test_a_real_continuation_names_its_task(studio, model, chosen, setting
     assert {k: v for k, v in payload.items() if k in ALL} == settings
     assert sorted(media["ignored_parameters"]) == sorted(ignored)
     assert media["source_media_id"] == "stv_six:concat" and media["duration"] == settings["duration"]
+
+
+@pytest.mark.parametrize(("model", "seconds"), [(GROK, 12), (GROK, 1), (OMNI, 30)])
+async def test_another_length_is_never_ordered_instead(studio, model, seconds):
+    refused = _body(await _extend(model, duration=seconds, client_request_id="more-00001"))
+    assert refused["error_code"] == "invalid_request" and f"not by {seconds} s" in refused["detail"]
+    assert studio.posts == studio.uploads == []
+
+
+async def test_an_extension_has_a_preview_that_matches_its_cap(studio):
+    preview = await sr.estimate_cost(_request(), sr.CostEstimateRequest(
+        model=WAN, operation="extend_video", source_video_id="stv_six", resolution="720p"))
+    # Six seconds in; five new ones, billed together with the source at worst.
+    assert preview["usd"] == pytest.approx(1.7)
+    order = _body(await _extend(WAN, resolution="720p", max_cost_usd=1.7))
+    assert order["estimated_cost_usd"] == preview["usd"]
 
 
 @pytest.mark.parametrize(("result", "source", "segment", "joined"), [
@@ -305,3 +321,14 @@ async def test_the_conversion_really_gives_24_pictures_a_second(tmp_path):
     times = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "frame=pts_time",
                             "-of", "csv=p=0", output], capture_output=True, text=True, check=True).stdout.split()
     assert all(abs(float(t.strip(",")) - i / 24) < 0.001 for i, t in enumerate(times)) and len(times) in (47, 48, 49)
+
+
+@pytest.mark.parametrize(("image", "takes"), [
+    ({"type": "image", "supported_inputs": {"role": {"values": ["first_frame"]}}}, None),
+    ({"type": "image"}, True), ({"type": "text"}, False),
+])
+def test_a_first_frame_is_no_reference(image, takes):
+    from routes.studio.studio_preprocess import supports_character_reference, takes_reference_images
+    constraints = {"id": "acme/film", "input_modalities": [image]}
+    assert takes_reference_images(constraints) is takes
+    assert supports_character_reference(constraints) is bool(takes)
