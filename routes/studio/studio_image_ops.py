@@ -108,7 +108,7 @@ async def image_op(request: Request, req: ImageOpRequest):
     return await studio._paid(user, "image_op", req, lambda: _image_op(user, req))
 
 
-def _build(user, req: ImageOpRequest) -> google.GoogleOrder:
+def _build(user, req: ImageOpRequest, catalogue: google.Catalogue) -> google.GoogleOrder:
     def _read(file_id: str) -> bytes:
         with open(studio._resolve_media_path(file_id, user), "rb") as f:
             return f.read()
@@ -117,18 +117,18 @@ def _build(user, req: ImageOpRequest) -> google.GoogleOrder:
     if req.operation == "upscale":
         if req.image_size == "1K":
             raise StudioError(422, "Upscaling starts at 2K.", "invalid_request")
-        return google.build_upscale(source, req.image_size or "2K")
+        return google.build_upscale(source, req.image_size or "2K", catalogue)
     if req.operation == "cutout":
-        return google.build_cutout(source, req.prompt, req.image_size)
+        return google.build_cutout(source, req.prompt, req.image_size, catalogue)
     if req.operation == "layers":
-        return google.build_layers(source, req.prompt, req.image_size, req.layer_count)
+        return google.build_layers(source, req.prompt, req.image_size, req.layer_count, catalogue)
     if req.operation == "vectorize":
-        return google.build_vectorize(source, req.prompt, req.image_size)
+        return google.build_vectorize(source, req.prompt, req.image_size, catalogue)
     if req.image_size:
         raise StudioError(422, "An edited image keeps the size of its source; leave image_size out.", "invalid_request")
     if not req.mask_id:
         raise StudioError(422, "mask_id is required to change a part of an image.", "invalid_request")
-    return google.build_inpaint(source, _read(req.mask_id), req.prompt, [_read(i) for i in req.reference_ids])
+    return google.build_inpaint(source, _read(req.mask_id), req.prompt, [_read(i) for i in req.reference_ids], catalogue)
 
 
 async def _image_op(user, req: ImageOpRequest) -> Dict[str, Any]:
@@ -140,8 +140,9 @@ async def _image_op(user, req: ImageOpRequest) -> Dict[str, Any]:
                 400, f"Google API key not configured. Add an endpoint for {google.GOOGLE_HOST} in Settings -> Models.",
                 "not_configured",
             )
+        catalogue = await studio._google_catalogue()
         async with _build_slot:
-            order = await asyncio.to_thread(_build, user, req)
+            order = await asyncio.to_thread(_build, user, req, catalogue)
 
         async def _estimate():
             return order.cost
@@ -166,7 +167,7 @@ async def _image_op(user, req: ImageOpRequest) -> Dict[str, Any]:
         db.commit()
         parts: List[tuple] = []
         task = asyncio.create_task(studio._run_photo_job(
-            media_id, lambda: _generate(api_key, media_id, req, order, parts), "provider_error", "computed",
+            media_id, lambda: _generate(api_key, req, order, parts, catalogue), "provider_error", "computed",
             lambda db, main: _add_parts(db, main, parts),
         ))
         studio._local_photo_jobs[media_id] = (task, None)
@@ -176,7 +177,7 @@ async def _image_op(user, req: ImageOpRequest) -> Dict[str, Any]:
 
 
 async def _generate(
-    api_key: str, media_id: str, req: ImageOpRequest, order: google.GoogleOrder, parts: List[tuple],
+    api_key: str, req: ImageOpRequest, order: google.GoogleOrder, parts: List[tuple], catalogue: google.Catalogue,
 ) -> tuple:
     async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
         resp = await submit(
@@ -208,7 +209,7 @@ async def _generate(
                 if os.path.exists(path):
                     os.remove(path)
             raise
-    return image, None, None, google.computed_cost(data, req.operation == "vectorize")
+    return image, None, None, google.computed_cost(data, req.operation == "vectorize", catalogue)
 
 
 def _add_parts(db, main: StudioMedia, parts: List[tuple]) -> None:

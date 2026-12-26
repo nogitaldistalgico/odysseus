@@ -90,6 +90,11 @@ def studio(monkeypatch, tmp_path):
     monkeypatch.setattr(sr, "STUDIO_MEDIA_DIR", str(media))
     monkeypatch.setattr(sr, "_local_photo_jobs", {})
     monkeypatch.setattr(rq, "_running", {})
+
+    async def catalogue():
+        return {"photo": [], "video": []}
+
+    monkeypatch.setattr(sr, "_openrouter_studio_models", catalogue)
     monkeypatch.setattr(httpx, "AsyncClient", Client)
     monkeypatch.delenv("ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD", raising=False)
     return state
@@ -311,7 +316,7 @@ def test_an_order_without_an_id_is_refused():
         ops.ImageOpRequest(operation="upscale", source_id="st_photo")
 
 
-async def test_the_price_is_known_beforehand():
+async def test_the_price_is_known_beforehand(studio):
     edit = await sr._estimate(sr.CostEstimateRequest(model="-", operation="inpaint", resolution="1K"))
     large = await sr._estimate(sr.CostEstimateRequest(model="-", operation="upscale", resolution="8k"))
     assert edit["usd"] == pytest.approx(0.0445, abs=1e-4) and large["usd"] == pytest.approx(0.3419, abs=1e-4)

@@ -52,6 +52,54 @@ _video_constraints_cache_time: float = 0
 _CONSTRAINTS_TTL: int = 3600  # 1 hour
 
 
+def video_constraints(m: Dict[str, Any]) -> Dict[str, Any]:
+    """One model of GET /api/v1/videos/models: everything OpenRouter publishes,
+    so a new field is usable without touching this list again. The defaults
+    are for fields the code reads without checking."""
+    return {
+        **m,
+        "supported_resolutions": m.get("supported_resolutions", []),
+        "supported_aspect_ratios": m.get("supported_aspect_ratios", []),
+        "supported_sizes": m.get("supported_sizes", []),
+        "supported_durations": m.get("supported_durations", []),
+        "supported_frame_images": m.get("supported_frame_images"),
+        # Whether the model takes generate_audio at all.
+        "generate_audio": m.get("generate_audio", False),
+        "seed": m.get("seed", False),
+        "pricing_skus": m.get("pricing_skus", {}),
+        "description": m.get("description", ""),
+        "supported_parameters": m.get("supported_parameters", []),
+        "allowed_passthrough_parameters": m.get("allowed_passthrough_parameters", []),
+        "supported_tasks": m.get("supported_tasks"),
+    }
+
+
+def input_modality(constraints: Dict[str, Any], kind: str) -> Optional[Dict[str, Any]]:
+    """What the catalogue says about one kind of input: its limits, ``{}`` when
+    it is taken without further detail, None when it is not taken or nothing
+    is published (see publishes_inputs)."""
+    for entry in constraints.get("input_modalities") or []:
+        if isinstance(entry, dict) and entry.get("type") == kind:
+            return entry.get("supported_inputs") or {}
+    return None
+
+
+def publishes_inputs(constraints: Dict[str, Any]) -> bool:
+    return bool(constraints.get("input_modalities"))
+
+
+def takes_reference_images(constraints: Dict[str, Any]) -> Optional[bool]:
+    """True/False as published, None when images are only named as frames: the
+    catalogue lists frame roles even for models that take references too."""
+    if not publishes_inputs(constraints):
+        return None
+    image = input_modality(constraints, "image")
+    if image is None:
+        return False
+    roles = (image.get("role") or {}).get("values")
+    return True if not roles or "reference" in roles else None
+
+
 async def _fetch_video_model_constraints() -> Dict[str, Any]:
     """Fetch and cache per-model constraints from OpenRouter's dedicated
     video-models endpoint.  Returns a dict keyed by model ID."""
@@ -77,24 +125,7 @@ async def _fetch_video_model_constraints() -> Dict[str, Any]:
                 model_id = m.get("id")
                 if not model_id:
                     continue
-                cache[model_id] = {
-                    "supported_resolutions": m.get("supported_resolutions", []),
-                    "supported_aspect_ratios": m.get("supported_aspect_ratios", []),
-                    "supported_sizes": m.get("supported_sizes", []),
-                    "supported_durations": m.get("supported_durations", []),
-                    "supported_frame_images": m.get("supported_frame_images"),
-                    # Whether the model takes generate_audio at all; the
-                    # /api/studio/models listing already exposes this, the
-                    # generation path needs it to decide what to forward.
-                    "generate_audio": m.get("generate_audio", False),
-                    "pricing_skus": m.get("pricing_skus", {}),
-                    "description": m.get("description", ""),
-                    "allowed_passthrough_parameters": m.get("allowed_passthrough_parameters", []),
-                    "supported_parameters": m.get("supported_parameters", []),
-                    "supported_tasks": m.get("supported_tasks"),
-                    "input_modalities": m.get("input_modalities"),
-                    "required_input_modalities": m.get("required_input_modalities"),
-                }
+                cache[model_id] = video_constraints(m)
             _video_constraints_cache = cache
             _video_constraints_cache_time = time.time()
             logger.info("Cached constraints for %d video models from OpenRouter", len(cache))
@@ -332,7 +363,12 @@ def validate_payload_params(
 def supports_real_continuation(constraints: Dict[str, Any]) -> bool:
     """Return *True* if the model supports real video continuation (sending
     an existing video as reference input, not just a single frame)."""
-    
+    # Published for current models; what follows covers older ones that bill
+    # or describe a continuation without listing the task.
+    tasks = constraints.get("supported_tasks")
+    if isinstance(tasks, list):
+        return "extend" in tasks
+
     # 1. Check pricing SKUs for video input billing
     skus = constraints.get("pricing_skus", {})
     if isinstance(skus, dict):
@@ -411,6 +447,9 @@ def supports_character_reference(constraints: Dict[str, Any]) -> bool:
     support character reference via injected reference images. We also check known
     series and keywords as a fallback.
     """
+    if publishes_inputs(constraints):
+        return input_modality(constraints, "image") is not None
+
     arch = constraints.get("architecture", {})
     input_mods = arch.get("input_modalities") or []
     if "image" in input_mods:

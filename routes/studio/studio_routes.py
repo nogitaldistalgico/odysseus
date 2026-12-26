@@ -32,12 +32,14 @@ from routes.studio.studio_requests import (
 from routes.studio.studio_preprocess import (
     get_model_constraints, preprocess_reference_image, validate_payload_params,
     supports_real_continuation, supports_video_editing, supports_character_reference,
+    takes_reference_images, video_constraints,
 )
 from routes.studio.studio_ffmpeg import (
     get_video_info, extract_last_frame, extract_frame_at, concatenate_videos, is_ffmpeg_available,
 )
 from routes.studio.studio_video_edit import (
-    conversion_command, edit_parameters, needs_conversion, refuse_unusable_images,
+    already_joined, conversion_command, edit_parameters, extend_parameters, needs_conversion,
+    refuse_unusable_images,
 )
 from src.s3_utils import upload_video_and_get_presigned_url
 import mimetypes
@@ -54,9 +56,9 @@ STUDIO_VIDEO_EXTS = {"mp4", "mov", "webm", "mkv", "m4v"}
 STUDIO_REFERER = os.getenv("ODYSSEUS_STUDIO_REFERER", "https://github.com/odysseus-dev/odysseus")
 
 # Model used to expand a short prompt into a detailed one. claude-3.5-sonnet was
-# hardcoded here; keep it configurable so it doesn't rot again.
+# hardcoded here; OpenRouter's alias always names the current one.
 STUDIO_MAGIC_PROMPT_MODEL = os.getenv(
-    "ODYSSEUS_STUDIO_MAGIC_PROMPT_MODEL", "anthropic/claude-sonnet-4.5"
+    "ODYSSEUS_STUDIO_MAGIC_PROMPT_MODEL", "~anthropic/claude-sonnet-latest"
 )
 
 import enum
@@ -446,6 +448,7 @@ async def _fetch_studio_models():
                     "max_image_references": max_refs,
                     "supports_seed": "seed" in c,
                     "supported_parameters": c,
+                    "max_output_tokens": (m.get("top_provider") or {}).get("max_completion_tokens"),
                     "pricing": m.get("pricing", {}),
                 }
                 photos.append(entry)
@@ -458,22 +461,7 @@ async def _fetch_studio_models():
                 for m in vid_constraints_resp.json().get("data", []):
                     mid = m.get("id")
                     if mid:
-                        constraints_by_id[mid] = {
-                            "supported_resolutions": m.get("supported_resolutions", []),
-                            "supported_aspect_ratios": m.get("supported_aspect_ratios", []),
-                            "supported_sizes": m.get("supported_sizes", []),
-                            "supported_durations": m.get("supported_durations", []),
-                            "supported_frame_images": m.get("supported_frame_images"),
-                            "generate_audio": m.get("generate_audio", False),
-                            "seed": m.get("seed", False),
-                            "pricing_skus": m.get("pricing_skus", {}),
-                            "description": m.get("description", ""),
-                            "supported_parameters": m.get("supported_parameters", []),
-                            "supported_tasks": m.get("supported_tasks"),
-                            "input_modalities": m.get("input_modalities"),
-                            "required_input_modalities": m.get("required_input_modalities"),
-                            "allowed_passthrough_parameters": m.get("allowed_passthrough_parameters", []),
-                        }
+                        constraints_by_id[mid] = video_constraints(m)
 
             # ----------------------------------------------------------
             # Video models
@@ -541,9 +529,12 @@ async def _fetch_studio_models():
                     supports_refs = max_refs > 0
                 elif ref_params & (param_names | allowed_passthrough):
                     supports_refs = True
+                elif (published := takes_reference_images(c)) is not None:
+                    supports_refs = published
                 else:
-                    # No structured signal exists for this in OpenRouter's video
-                    # catalogue today, so the description is all there is. A hit
+                    # The catalogue names images only as first or last frames,
+                    # also for models that take references. The description
+                    # is all there is then. A hit
                     # is meaningful; a miss is NOT evidence of absence, so it
                     # stays None rather than becoming a false negative — with
                     # `False` most of the catalogue would be wrongly excluded.
@@ -652,6 +643,11 @@ async def estimate_cost(request: Request, req: CostEstimateRequest):
     return await _estimate(req)
 
 
+async def _google_catalogue():
+    from routes.studio import studio_google as google
+    return google.read_catalogue(await _openrouter_photo_entry(google.CATALOGUE_ID))
+
+
 async def _estimate_video_edit(user, req: CostEstimateRequest) -> Dict[str, Any]:
     """The most editing this video with these settings can cost."""
     from routes.studio.studio_pricing import video_cost_ceiling
@@ -675,6 +671,7 @@ async def _estimate_video_edit(user, req: CostEstimateRequest) -> Dict[str, Any]
     result = video_cost_ceiling(
         constraints.get("pricing_skus"), payload,
         supported_durations=constraints.get("supported_durations"), source_duration=seconds,
+        default_resolution=constraints.get("default_resolution"),
     )
     return {**result, "model": req.model, "duration": payload.get("duration") or seconds, "currency": "USD"}
 
@@ -715,7 +712,8 @@ async def _estimate(req: CostEstimateRequest) -> Dict[str, Any]:
         # The source always goes along, for an edit also its mask.
         inputs = 2 + max(0, req.reference_image_count) if req.operation == "inpaint" else 1
         return {
-            **google.estimate(req.operation, size, inputs, req.prompt, req.layer_count),
+            **google.estimate(
+                req.operation, size, inputs, req.prompt, req.layer_count, await _google_catalogue()),
             "model": google.GOOGLE_MODEL_ID, "duration": None, "currency": "USD",
         }
 
@@ -799,6 +797,7 @@ async def _approve_video_cost(payload: Dict[str, Any], constraints: dict, source
         return video_cost_ceiling(
             constraints.get("pricing_skus"), payload,
             supported_durations=constraints.get("supported_durations"), source_duration=source_duration,
+            default_resolution=constraints.get("default_resolution"),
         )
     await approve_cost(_ceiling)
 
@@ -2152,7 +2151,11 @@ async def finalize_video_job(media_id: str) -> bool:
                 source = db.query(StudioMedia).filter(StudioMedia.id == real_source_id).first()
                 if source:
                     source_path = os.path.join(STUDIO_MEDIA_DIR, source.filename)
-                    if os.path.exists(source_path):
+                    if m.generation_mode == "extend_continuation" and is_ffmpeg_available() and already_joined(
+                        (await get_video_info(filepath)).get("duration"), source.duration, m.duration,
+                    ):
+                        logger.info("%s already contains its source", m.id)
+                    elif os.path.exists(source_path):
                         try:
                             concat_path = os.path.join(
                                 STUDIO_MEDIA_DIR, f"stv_{uuid.uuid4().hex[:12]}.mp4"
@@ -2433,6 +2436,8 @@ async def _extend_video(user, req: VideoExtendRequest):
             payload["generate_audio"] = req.generate_audio
 
         generation_mode: str
+        ignored: List[str] = []
+        source_seconds = source.duration
 
         if req.use_real_continuation:
             # --- Real continuation: send entire video as reference ---
@@ -2443,15 +2448,27 @@ async def _extend_video(user, req: VideoExtendRequest):
                     "Set use_real_continuation=false to use frame-based extension instead.",
                 )
 
-            # Read source video and encode as base64 data URL
+            # Without the task, models that know it treat the video as a mere
+            # reference and make a new one.
+            as_task = "extend" in (constraints.get("supported_tasks") or [])
+            if as_task:
+                source_seconds = await _source_seconds(source, source_path)
+                params, ignored = extend_parameters(target_model, constraints, req.model_dump(), source_seconds)
+                refuse_unusable_images(target_model, constraints, len(refs))
+                payload = {"model": target_model, "prompt": prompt, **params}
+
             # Upload source video to user's private S3 bucket and generate a presigned HTTPS URL for OpenRouter
             s3_object_name = f"studio_export_{os.path.basename(source_path)}"
-            video_url = await upload_video_and_get_presigned_url(source_path, s3_object_name)
+            if as_task and needs_conversion(target_model):
+                video_url = await _upload_converted(target_model, source_path, s3_object_name)
+            else:
+                video_url = await upload_video_and_get_presigned_url(source_path, s3_object_name, 1800)
 
-            payload["input_video"] = {
-                "type": "video_url",
-                "video_url": {"url": video_url},
-            }
+            if not as_task:
+                payload["input_video"] = {
+                    "type": "video_url",
+                    "video_url": {"url": video_url},
+                }
             # OpenRouter allows multiple references, including video + images
             payload["input_references"] = [
                 {
@@ -2491,7 +2508,7 @@ async def _extend_video(user, req: VideoExtendRequest):
 
         # Validate payload params
         payload = validate_payload_params(payload, constraints)
-        await _approve_video_cost(payload, constraints, source.duration)
+        await _approve_video_cost(payload, constraints, source_seconds)
 
         # 4. Send to OpenRouter
         async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
@@ -2519,6 +2536,8 @@ async def _extend_video(user, req: VideoExtendRequest):
                 job_status="pending" if polling_url else "completed",
                 source_media_id=f"{req.source_video_id}:concat" if req.concatenate else req.source_video_id,
                 generation_mode=generation_mode,
+                # What was ordered, until the finished file says how long it is.
+                duration=payload.get("duration"),
             )
 
             if url_data:
@@ -2559,6 +2578,7 @@ async def _extend_video(user, req: VideoExtendRequest):
             result = _media_to_dict(new_media)
             result["concatenated"] = req.concatenate
             result["continuation_mode"] = generation_mode
+            result["ignored_parameters"] = ignored
             return result
     except HTTPException:
         raise
@@ -2649,7 +2669,7 @@ async def _edit_video(user, req: VideoEditRequest):
         # The link has to last until the provider starts on the job.
         s3_object_name = f"studio_export_{os.path.basename(source_path)}"
         if needs_conversion(target_model):
-            video_url = await _upload_converted(source_path, s3_object_name)
+            video_url = await _upload_converted(target_model, source_path, s3_object_name)
         else:
             video_url = await upload_video_and_get_presigned_url(source_path, s3_object_name, 1800)
 
@@ -2733,14 +2753,14 @@ async def _edit_video(user, req: VideoEditRequest):
         db.close()
 
 
-async def _upload_converted(source_path: str, object_name: str) -> str:
+async def _upload_converted(model: str, source_path: str, object_name: str) -> str:
     """Upload a copy of the video in the format the model insists on."""
     import tempfile
     from routes.studio.studio_ffmpeg import _run_ffmpeg
 
     if not is_ffmpeg_available():
         raise StudioError(503, "FFmpeg is not installed on the server; this model needs a converted video.", "not_configured")
-    command = conversion_command(await get_video_info(source_path), source_path, "")
+    command = conversion_command(model, await get_video_info(source_path), source_path, "")
     with tempfile.TemporaryDirectory(prefix="studio_edit_") as folder:
         converted = os.path.join(folder, "source.mp4")
         code, log = await _run_ffmpeg([*command[:-1], converted], timeout=600)

@@ -183,6 +183,43 @@ async def test_only_models_that_can_edit_are_priced(studio):
     assert exc.value.status_code == 400
 
 
+async def _extend(model, **fields):
+    return await sr.extend_video(_request(), sr.VideoExtendRequest(**{
+        "source_video_id": "stv_six", "prompt": "go on", "model": model, "use_real_continuation": True, **fields}))
+
+
+@pytest.mark.parametrize(("model", "chosen", "settings", "ignored"), [
+    (WAN, {}, {"duration": 5}, []),
+    (OMNI, {"duration": 4, "resolution": "720p"}, {"duration": 4, "resolution": "720p"}, []),
+    (GROK, {"duration": 12, "resolution": "720p"}, {"duration": 5}, ["resolution", "duration"]),
+])
+async def test_a_real_continuation_names_its_task(studio, model, chosen, settings, ignored):
+    media = await _extend(model, **chosen)
+    (payload,) = studio.posts
+    assert payload["task"] == "extend" and "input_video" not in payload
+    assert {k: v for k, v in payload.items() if k in ALL} == settings
+    assert sorted(media["ignored_parameters"]) == sorted(ignored)
+    assert media["source_media_id"] == "stv_six:concat" and media["duration"] == settings["duration"]
+
+
+@pytest.mark.parametrize(("result", "source", "segment", "joined"), [
+    (11.0, 6.0, 5.0, True), (5.0, 6.0, 5.0, False), (11.1, 6.02, 5, True), (5.1, 40.0, 5, False), (11.0, None, 5, False),
+    (11.0, 6.0, None, False),
+])
+def test_a_result_that_contains_its_source_is_recognised(result, source, segment, joined):
+    assert ve.already_joined(result, source, segment) is joined
+
+
+def test_a_published_limit_replaces_the_one_from_the_prose():
+    def limited(seconds):
+        return {**MODELS[GROK], "input_modalities": [
+            {"type": "video", "supported_inputs": {"max_duration_seconds": {"value": seconds}}}]}
+    ve.edit_parameters(GROK, limited(20), {}, 15.0)
+    with pytest.raises(HTTPException) as exc:
+        ve.edit_parameters(WAN, {**limited(4), **{"supported_durations": None}}, {}, 6.0)
+    assert "up to 4 s" in exc.value.detail
+
+
 async def test_aleph_is_asked_the_way_it_always_was(studio):
     await _edit(ALEPH, aspect_ratio="1:1")
     (payload,) = studio.posts
@@ -220,10 +257,10 @@ async def test_muse_gets_a_converted_copy(studio):
 def test_muse_sizes(size, expected):
     if expected is None:
         with pytest.raises(HTTPException) as exc:
-            ve._muse_size(*size)
+            ve._fitting_size(MUSE, *size)
         assert exc.value.status_code == 422
     else:
-        assert ve._muse_size(*size) == expected
+        assert ve._fitting_size(MUSE, *size) == expected
 
 
 @pytest.mark.parametrize(("model", "fields", "usd"), [
@@ -261,7 +298,7 @@ async def test_the_conversion_really_gives_24_pictures_a_second(tmp_path):
     source, output = str(tmp_path / "in.mp4"), str(tmp_path / "out.mp4")
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=s=1920x1080:r=29.97:d=2",
                     "-f", "lavfi", "-i", "sine=440:d=2", "-pix_fmt", "yuv420p", source], check=True)
-    code, log = await ff._run_ffmpeg(ve.conversion_command(await ff.get_video_info(source), source, output), timeout=60)
+    code, log = await ff._run_ffmpeg(ve.conversion_command(MUSE, await ff.get_video_info(source), source, output), timeout=60)
     assert code == 0, log[-800:]
     info = await ff.get_video_info(output)
     assert (info["width"], info["height"], info["fps"], info["has_audio"]) == (1280, 720, 24.0, True)

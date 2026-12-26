@@ -13,8 +13,10 @@ from __future__ import annotations
 import base64
 import io
 import math
+import re
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
+import routes.studio.studio_pricing as pricing
 from routes.studio.studio_requests import StudioError
 
 GOOGLE_HOST = "generativelanguage.googleapis.com"
@@ -25,19 +27,50 @@ GOOGLE_MODEL_ID = f"google-direct/{GOOGLE_MODEL}"
 # v1beta: imageMetadata, imageConfig.task and 8K are not in v1.
 GOOGLE_URL = f"https://{GOOGLE_HOST}/v1beta/models/{GOOGLE_MODEL}:generateContent"
 
-IMAGE_TOKENS = {"1K": 1120, "2K": 1680, "4K": 3780, "8K": 11340}
-INPUT_IMAGE_TOKENS = 1120
-# Thinking cannot be switched off for edits and its length is not known up
-# front. Google's own example used about 550 tokens.
-THINKING_ALLOWANCE = 1000
-# Layers think at the highest level; an SVG is billed as text up to the
-# model's output limit, plus the pictures embedded in it.
-_LAYER_THINKING = 4000
-_SVG_MAX_TOKENS = 65536
+# The same model in OpenRouter's catalogue: the source for its prices and
+# shapes, since Google publishes neither in a machine-readable form.
+CATALOGUE_ID = f"google/{GOOGLE_MODEL}"
+IMAGE_TOKENS = {size.upper(): tokens for size, tokens in pricing.IMAGE_TOKENS[CATALOGUE_ID].items()}
+INPUT_IMAGE_TOKENS = pricing.REFERENCE_TOKENS[CATALOGUE_ID]
+# Layers think at the highest level.
+_LAYER_THINKING = 4 * pricing.THINKING_ALLOWANCE
 _SVG_IMAGES = 6
-ASPECT_RATIOS = ("1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9")
-# USD per token, https://aistudio.google.com/docs/models/gemini-nano-banana-3
-INPUT_USD, TEXT_USD, IMAGE_USD = 1.5e-6, 7.5e-6, 30e-6
+
+
+class Catalogue(NamedTuple):
+    """What is published about the model. The defaults are the values of
+    2026-12-26, for when the catalogue cannot be reached."""
+    input_usd: float = 1.5e-6
+    text_usd: float = 7.5e-6
+    image_usd: float = 30e-6
+    max_text_tokens: int = 65536  # an SVG is billed as text, up to this
+    aspect_ratios: Tuple[str, ...] = (
+        "1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9",
+    )
+
+
+DEFAULTS = Catalogue()
+
+
+def read_catalogue(entry: Optional[Dict[str, Any]]) -> Catalogue:
+    """The values of one entry of GET /api/studio/models."""
+    entry = entry or {}
+    prices, shapes = entry.get("pricing") or {}, (entry.get("supported_parameters") or {}).get("aspect_ratio") or {}
+
+    def _number(value: Any, default: float) -> float:
+        try:
+            return float(value) if float(value) > 0 else default
+        except (TypeError, ValueError):
+            return default
+    ratios = tuple(v for v in shapes.get("values") or [] if re.fullmatch(r"[1-9]\d*:[1-9]\d*", str(v)))
+    return Catalogue(
+        _number(prices.get("prompt"), DEFAULTS.input_usd),
+        _number(prices.get("completion"), DEFAULTS.text_usd),
+        _number(prices.get("image_output"), DEFAULTS.image_usd),
+        int(_number(entry.get("max_output_tokens"), DEFAULTS.max_text_tokens)),
+        ratios or DEFAULTS.aspect_ratios,
+    )
+
 
 UPSCALE_SIDE = {"2K": 2048, "4K": 4096, "8K": 8192}
 MAX_REFERENCES = 12  # 14 images in all, and the source and its mask are two
@@ -61,17 +94,19 @@ class GoogleOrder(NamedTuple):
 
 def estimate(
     operation: str, image_size: str, input_images: int, prompt: str = "", layer_count: int = 4,
+    catalogue: Catalogue = DEFAULTS,
 ) -> Dict[str, Any]:
     """The most one order should cost in USD. Google publishes every price but
     not how long the model thinks or how many layers it really returns."""
     # The model does not always keep to the number of layers: one spare.
     images = {"layers": layer_count + 1, "vectorize": _SVG_IMAGES}.get(operation, 1)
-    text = {"upscale": 0, "layers": _LAYER_THINKING, "vectorize": _SVG_MAX_TOKENS}.get(operation, THINKING_ALLOWANCE)
-    usd = images * IMAGE_TOKENS[image_size] * IMAGE_USD + input_images * INPUT_IMAGE_TOKENS * INPUT_USD
+    text = {"upscale": 0, "layers": _LAYER_THINKING, "vectorize": catalogue.max_text_tokens}.get(
+        operation, pricing.THINKING_ALLOWANCE)
+    usd = images * IMAGE_TOKENS[image_size] * catalogue.image_usd + input_images * INPUT_IMAGE_TOKENS * catalogue.input_usd
     basis = f"{images} {image_size} image{'s' if images > 1 else ''} + {input_images} input images"
     if operation != "upscale":
         # One token per character is more than any language needs.
-        usd += text * TEXT_USD + len(prompt) * INPUT_USD
+        usd += text * catalogue.text_usd + len(prompt) * catalogue.input_usd
         basis += f" + up to {text} text tokens"
     return {"usd": round(usd, 4), "basis": basis, "sku": "token"}
 
@@ -150,7 +185,9 @@ def _mask_for(data: bytes, size: Tuple[int, int]):
     return mask
 
 
-def build_inpaint(source: bytes, mask: bytes, prompt: str, references: List[bytes]) -> GoogleOrder:
+def build_inpaint(
+    source: bytes, mask: bytes, prompt: str, references: List[bytes], catalogue: Catalogue = DEFAULTS,
+) -> GoogleOrder:
     if not prompt.strip():
         raise _refuse("A prompt is required to change the masked area.")
     if len(references) > MAX_REFERENCES:
@@ -172,11 +209,11 @@ def build_inpaint(source: bytes, mask: bytes, prompt: str, references: List[byte
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
         },
-        estimate("inpaint", size, 2 + len(references), prompt), image, area,
+        estimate("inpaint", size, 2 + len(references), prompt, catalogue=catalogue), image, area,
     )
 
 
-def build_upscale(source: bytes, image_size: str) -> GoogleOrder:
+def build_upscale(source: bytes, image_size: str, catalogue: Catalogue = DEFAULTS) -> GoogleOrder:
     image, part = _as_sent(source, "source", _UPSCALE_MAX_PIXELS)
     width, height = image.size
     if min(width, height) < 16:
@@ -195,15 +232,15 @@ def build_upscale(source: bytes, image_size: str) -> GoogleOrder:
                 "imageConfig": {"task": "UPSCALE", "imageSize": image_size},
             },
         },
-        estimate("upscale", image_size, 1),
+        estimate("upscale", image_size, 1, catalogue=catalogue),
     )
 
 
-def _nearest_ratio(width: int, height: int) -> str:
+def _nearest_ratio(width: int, height: int, ratios: Tuple[str, ...]) -> str:
     def _distance(label: str) -> float:
         w, h = label.split(":")
         return abs(math.log(int(w) / int(h)) - math.log(width / height))
-    return min(ASPECT_RATIOS, key=_distance)
+    return min(ratios, key=_distance)
 
 
 def _own_size(image) -> str:
@@ -214,7 +251,7 @@ def _own_size(image) -> str:
 
 def _whole_image_order(
     operation: str, source: bytes, instruction: str, prompt: str, image_size: Optional[str],
-    config: Dict[str, Any], layer_count: int = 4, **generation,
+    config: Dict[str, Any], catalogue: Catalogue, layer_count: int = 4, **generation,
 ) -> GoogleOrder:
     image, part = _as_sent(source, "source", _UPSCALE_MAX_PIXELS)
     _check_ratio(image.width, image.height, "source")
@@ -225,42 +262,49 @@ def _whole_image_order(
             "contents": [{"role": "user", "parts": [part, {"text": text}]}],
             "generationConfig": {
                 "responseModalities": ["TEXT", "IMAGE"],
-                "imageConfig": {"aspectRatio": _nearest_ratio(image.width, image.height), "imageSize": size, **config},
+                "imageConfig": {"aspectRatio": _nearest_ratio(
+                    image.width, image.height, catalogue.aspect_ratios), "imageSize": size, **config},
                 **generation,
             },
         },
-        estimate(operation, size, 1, text, layer_count),
+        estimate(operation, size, 1, text, layer_count, catalogue),
     )
 
 
-def build_cutout(source: bytes, prompt: str, image_size: Optional[str]) -> GoogleOrder:
+def build_cutout(
+    source: bytes, prompt: str, image_size: Optional[str], catalogue: Catalogue = DEFAULTS,
+) -> GoogleOrder:
     # No word about the background's look: "white" or "checkerboard" in the
     # prompt gets painted instead of left out.
     subject = prompt.strip() or "the main subject"
     return _whole_image_order(
         "cutout", source,
         "Isolate one object from this image and leave everything around it empty. Keep its shape, colours, "
-        "details and position exactly as they are. The object:", subject, image_size, {"background": "TRANSPARENT"},
+        "details and position exactly as they are. The object:", subject, image_size, {"background": "TRANSPARENT"}, catalogue,
     )
 
 
-def build_layers(source: bytes, prompt: str, image_size: Optional[str], layer_count: int) -> GoogleOrder:
+def build_layers(
+    source: bytes, prompt: str, image_size: Optional[str], layer_count: int, catalogue: Catalogue = DEFAULTS,
+) -> GoogleOrder:
     # There is no field for layers; Google documents this wording.
     return _whole_image_order(
         "layers", source,
         f"Decompose this image into {layer_count} separate full-canvas registered layers. The first is the complete "
         "background with every removed object filled in. Each further one shows a single foreground element at its "
         "original position with everything else transparent, ordered from back to front.",
-        prompt, image_size, {}, layer_count, thinkingConfig={"thinkingLevel": "HIGH"},
+        prompt, image_size, {}, catalogue, layer_count, thinkingConfig={"thinkingLevel": "HIGH"},
     )
 
 
-def build_vectorize(source: bytes, prompt: str, image_size: Optional[str]) -> GoogleOrder:
+def build_vectorize(
+    source: bytes, prompt: str, image_size: Optional[str], catalogue: Catalogue = DEFAULTS,
+) -> GoogleOrder:
     if image_size in ("4K", "8K"):
         raise _refuse("An SVG is made at 2K at most.")
     return _whole_image_order(
         "vectorize", source, "Convert this image into a clean SVG with named groups and real text.",
-        prompt, image_size or "2K", {"task": "SVG_LAYERING"},
+        prompt, image_size or "2K", {"task": "SVG_LAYERING"}, catalogue,
     )
 
 
@@ -308,7 +352,7 @@ def parse_outputs(data: Any) -> List[Tuple[str, bytes]]:
     return images
 
 
-def computed_cost(data: Any, vector: bool = False) -> Optional[float]:
+def computed_cost(data: Any, vector: bool = False, catalogue: Catalogue = DEFAULTS) -> Optional[float]:
     """USD from the token counts Google reports, None when they are incomplete.
     Only a *vector* can do without image tokens."""
     usage = data.get("usageMetadata") if isinstance(data, dict) else None
@@ -321,7 +365,8 @@ def computed_cost(data: Any, vector: bool = False) -> Optional[float]:
     if not image and not vector:
         return None
     text = max(0, usage["candidatesTokenCount"] - image) + (usage.get("thoughtsTokenCount") or 0)
-    return round((usage.get("promptTokenCount") or 0) * INPUT_USD + text * TEXT_USD + image * IMAGE_USD, 6)
+    return round((usage.get("promptTokenCount") or 0) * catalogue.input_usd + text * catalogue.text_usd
+                 + image * catalogue.image_usd, 6)
 
 
 class Result(NamedTuple):

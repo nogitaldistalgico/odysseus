@@ -218,11 +218,12 @@ def _rates(skus: Dict[str, Any], families: tuple, resolution: Optional[str]) -> 
 def video_cost_ceiling(
     pricing_skus: Optional[Dict[str, Any]], payload: Dict[str, Any], *,
     supported_durations: Optional[list] = None, source_duration: Optional[float] = None,
+    default_resolution: Optional[str] = None,
 ) -> Dict[str, Any]:
     """The most one finished video payload can cost, in USD.
 
     Where the payload leaves something to the provider (length, resolution,
-    sound), the dearest published price counts. ``usd`` is None when a price
+    sound), the published default counts, or else the dearest price. ``usd`` is None when a price
     family is unknown here: a cap must not rest on a guess.
     """
     skus = {str(k).lower(): v for k, v in (pricing_skus or {}).items()}
@@ -243,10 +244,14 @@ def video_cost_ceiling(
         r.get("type") == "video_url" for r in payload.get("input_references") or [])
     references = [r for r in payload.get("input_references") or [] if r.get("type") != "video_url"]
     images = len(references) + len(payload.get("frame_images") or [])
-    resolution = str(payload.get("resolution") or "").strip().lower() or None
+    resolution = str(payload.get("resolution") or default_resolution or "").strip().lower() or None
     if payload.get("task") == "edit":
         # An edit keeps the length of its source, whatever duration was asked for.
         duration = max(payload.get("duration") or 0, source_duration) if source_duration else None
+    elif payload.get("task") == "extend":
+        # Some return, and may bill, the source together with the new part.
+        segment = payload.get("duration") or max(supported_durations or [0])
+        duration = segment + source_duration if segment and source_duration else None
     elif supported_durations:
         # The provider makes nothing shorter than its shortest length.
         duration = max(payload.get("duration") or max(supported_durations), min(supported_durations))
@@ -296,15 +301,15 @@ def video_cost_ceiling(
 # GET /api/v1/images/models/{id}/endpoints lists prices as
 # {"billable", "unit", "cost_usd", "variant"?}. Most models price per image,
 # often one entry per resolution and quality ("low_2k", "4k"). Token-priced
-# models need a token count, which is only documented for these:
+# models need a token count. The catalogue has none, so these come from
 # https://aistudio.google.com/docs/models/gemini-nano-banana-3
-_IMAGE_TOKENS = {
+IMAGE_TOKENS = {
     "google/gemini-nano-banana-3": {"1k": 1120, "2k": 1680, "4k": 3780, "8k": 11340},
 }
 # Tokens one reference image costs at the default media resolution, same source.
-_REFERENCE_TOKENS = {"google/gemini-nano-banana-3": 1120}
+REFERENCE_TOKENS = {"google/gemini-nano-banana-3": 1120}
 # Google's example thinks for about 550 tokens.
-_THINKING_ALLOWANCE = 1000
+THINKING_ALLOWANCE = 1000
 _DEFAULT_IMAGE_RESOLUTION = {"google/gemini-nano-banana-3": "1k"}
 _QUALITIES = {"low", "medium", "high"}
 
@@ -382,7 +387,7 @@ def _estimate_image_endpoint(
         sku = variant or "image"
         basis = f"{outputs} x ${price:.4f}/image"
     elif units == {"token"}:
-        tokens = _IMAGE_TOKENS.get(model, {}).get(resolution or _DEFAULT_IMAGE_RESOLUTION.get(model))
+        tokens = IMAGE_TOKENS.get(model, {}).get(resolution or _DEFAULT_IMAGE_RESOLUTION.get(model))
         rate = _to_float(out[0].get("cost_usd"))
         if not tokens or rate is None:
             return _unknown("priced per token; no token count is available up front")
@@ -401,7 +406,7 @@ def _estimate_image_endpoint(
         return _unknown("the price with reference images is not clear", [_to_float(e.get("cost_usd")) for e in out])
 
     if references > 0 and units == {"token"}:
-        tokens = _REFERENCE_TOKENS.get(model)
+        tokens = REFERENCE_TOKENS.get(model)
         if not tokens or prompt_token_usd is None:
             return _unknown("reference images are priced per token")
         total += references * tokens * prompt_token_usd
@@ -447,7 +452,7 @@ def estimate_image_cost(
     quality = str(quality).strip().lower() if quality and str(quality).lower() != "auto" else None
     # Token-priced models also bill the prompt and their thinking.
     text_usd = (len(prompt) * (_to_float(prompt_token_usd) or 0)
-                + _THINKING_ALLOWANCE * (_to_float(completion_token_usd) or 0))
+                + THINKING_ALLOWANCE * (_to_float(completion_token_usd) or 0))
     results = [
         _estimate_image_endpoint(
             ep.get("pricing") or [], model, resolution, quality,

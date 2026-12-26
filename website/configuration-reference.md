@@ -165,7 +165,7 @@ The source tree reads **165** `ODYSSEUS_*` variables: 113 an operator may want t
 | `ODYSSEUS_FITNESS_NOTE_TTL_DAYS` | `'21'` | `routes/fitness_routes.py` | Days a temporary fitness-coach note keeps shaping the score before it expires. |
 | `ODYSSEUS_INPROCESS_STUDIO_JOBS` | `'1'` | `app.py` | On by default. Set to 0 to disable the in-process Studio job finaliser, e.g. when another worker runs it. |
 | `ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD` | `''` | `routes/studio/studio_image_ops.py` | Most the Studio's image operations at Google may cost per calendar month (UTC), in US dollars, for all accounts together. Defaults to 10; 0 turns them off. |
-| `ODYSSEUS_STUDIO_MAGIC_PROMPT_MODEL` | `'anthropic/claude-sonnet-4.5'` | `routes/studio/studio_routes.py` | OpenRouter model the Studio uses to expand a short prompt into a detailed one. |
+| `ODYSSEUS_STUDIO_MAGIC_PROMPT_MODEL` | `'~anthropic/claude-sonnet-latest'` | `routes/studio/studio_routes.py` | OpenRouter model the Studio uses to expand a short prompt into a detailed one. |
 | `ODYSSEUS_STUDIO_POLL_SECONDS` | `'20'` | `app.py` | Interval in seconds of the background sweep that finishes pending Studio video jobs whose client went away. |
 | `ODYSSEUS_STUDIO_REFERER` | `'https://github.com/odysseus-dev/odysseus'` | `routes/studio/studio_routes.py` | HTTP-Referer the Studio sends to OpenRouter for attribution. |
 

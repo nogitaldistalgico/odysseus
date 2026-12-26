@@ -91,7 +91,13 @@ Tests: `tests/test_studio_paid_requests.py`.
 
 Tests: `tests/test_studio_google.py`, `tests/test_studio_image_ops.py`.
 
-## Media Studio: Videos bearbeiten
+## Media Studio: Angaben zu den Modellen
+
+Fähigkeiten, erlaubte Werte, Grenzen und Preise kommen aus dem Katalog von OpenRouter (`/videos/models`, `/images/models`, `/images/models/{id}/endpoints`, `/models`), auch die Preise für den direkten Google-Weg. Neue Felder des Katalogs stehen über `video_constraints` in `routes/studio/studio_preprocess.py` sofort zur Verfügung.
+
+Fest im Code steht nur, was der Katalog nicht hergibt: die Regeln in `_PROSE` (`routes/studio/studio_video_edit.py`) und die Token je Bildgröße (`IMAGE_TOKENS` in `routes/studio/studio_pricing.py`), beide mit Quelle. Veröffentlicht OpenRouter eine Höchstlänge für Eingangsvideos, geht sie vor.
+
+## Media Studio: Videos bearbeiten und verlängern
 
 `POST /api/studio/edit-video` arbeitet mit jedem Modell, das bei OpenRouter `edit` in `supported_tasks` führt, dazu mit den älteren Modellen ohne diese Angabe. Code: `routes/studio/studio_video_edit.py`.
 
@@ -99,6 +105,7 @@ Tests: `tests/test_studio_google.py`, `tests/test_studio_image_ops.py`.
 - Regeln der Anbieter sind eingebaut: Gemini Omni bekommt immer eine Dauer, xAI nie eine Einstellung, Muse eine auf 24 Bilder pro Sekunde und feste Maße umgerechnete Kopie. Zu lange Vorlagen werden vor dem Bezahlen abgewiesen.
 - Preis vorab: `estimate-cost` mit `operation: "edit_video"`, `source_video_id` und den Einstellungen.
 - `supported_tasks` steht je Videomodell in `/api/studio/models`.
+- `extend-video` mit `use_real_continuation` schickt Modellen, die `extend` in `supported_tasks` führen, diese Aufgabe samt Dauer. Enthält das Ergebnis die Vorlage schon, wird sie nicht noch einmal davorgesetzt.
 
 Tests: `tests/test_studio_video_edit.py`.
 

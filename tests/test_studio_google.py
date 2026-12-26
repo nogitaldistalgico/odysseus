@@ -195,6 +195,22 @@ def test_http_errors_are_classified(status, body, code):
     assert g.error_code(status, body) == code
 
 
+def test_prices_and_shapes_come_from_the_catalogue():
+    entry = {"pricing": {"prompt": "0.000002", "completion": "0.00001", "image_output": "0.00006"},
+             "max_output_tokens": 1000, "supported_parameters": {"aspect_ratio": {"values": ["auto", "1:1", "2:1"]}}}
+    live = g.read_catalogue(entry)
+    assert live == (2e-6, 1e-5, 6e-5, 1000, ("1:1", "2:1"))
+    order = g.build_cutout(_png((1600, 900)), "x", "2K", live)
+    assert _config(order)["imageConfig"]["aspectRatio"] == "2:1"
+    assert g.build_upscale(_png(), "4K", live).cost["usd"] == pytest.approx(3780 * 6e-5 + 1120 * 2e-6, abs=1e-4)
+
+
+@pytest.mark.parametrize("entry", [None, {}, {"pricing": {"prompt": "0", "completion": None, "image_output": "x"}}])
+def test_without_a_catalogue_the_last_known_values_count(entry):
+    # A missing price must never read as free.
+    assert g.read_catalogue(entry) == g.DEFAULTS
+
+
 def test_cost_follows_the_reported_tokens():
     usage = {
         "promptTokenCount": 2240, "candidatesTokenCount": 1700, "thoughtsTokenCount": 500,

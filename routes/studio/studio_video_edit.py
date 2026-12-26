@@ -1,27 +1,45 @@
-"""What each provider wants when an existing video is edited.
+"""Editing or extending an existing video, whatever the provider behind it.
 
-OpenRouter has one interface for it (``task: "edit"`` with the source as a
-``video_url`` reference), but the providers behind it contradict each other:
-one refuses a duration, the next insists on it. The rules come from
-https://openrouter.ai/docs/guides/overview/multimodal/video-generation,
-"Editing and Extending Videos" (read 2026-12-26). Nothing here is sent or
-stored; a request that cannot work is refused before it costs anything.
+What a model can do, takes and costs is read from OpenRouter's catalogue.
+Left over are a few rules it only describes in prose
+(https://openrouter.ai/docs/guides/overview/multimodal/video-generation,
+"Editing and Extending Videos", read 2026-12-26): they are collected in
+``_PROSE`` and give way as soon as the catalogue publishes the same thing.
+Nothing here is sent or stored; a request that cannot work is refused before
+it costs anything.
 """
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import routes.studio.studio_ffmpeg as ff
-from routes.studio.studio_preprocess import _find_nearest_str
+from routes.studio.studio_preprocess import _find_nearest_str, input_modality, publishes_inputs
 from routes.studio.studio_requests import StudioError
 
-# Keeps length, shape and resolution of the source and refuses every setting.
-_XAI, _XAI_MAX_SECONDS = "x-ai/", 8.7
-# The only one that must be told how long the result is.
-_OMNI = "google/gemini-omni"
-_MUSE, _MUSE_MAX_SECONDS = "meta/muse-video", 30.0
-_MUSE_SIZES = ((1280, 720), (720, 1280), (960, 720), (720, 960), (720, 720), (1680, 720))
+class _Rules(NamedTuple):
+    settings: Tuple[str, ...] = ("duration", "resolution", "aspect_ratio", "generate_audio")
+    max_source: Optional[float] = None      # seconds
+    max_segment: Optional[int] = None       # seconds added by one extension
+    needs_duration: bool = False            # refuses an edit without one
+    sizes: Tuple[Tuple[int, int], ...] = ()  # and exactly 24 pictures a second
+
+
+# (model prefix, task) -> what only the documentation says.
+_PROSE = {
+    ("x-ai/", "edit"): _Rules(settings=(), max_source=8.7),
+    ("x-ai/", "extend"): _Rules(settings=("duration",), max_source=15.0, max_segment=10),
+    ("google/gemini-omni", "edit"): _Rules(needs_duration=True),
+    ("meta/muse-video", None): _Rules(
+        max_source=30.0,
+        sizes=((1280, 720), (720, 1280), (960, 720), (720, 960), (720, 720), (1680, 720))),
+}
+_NO_RULES = _Rules()
+
+
+def _rules(model: str, task: Optional[str]) -> _Rules:
+    return next((r for (prefix, t), r in _PROSE.items() if model.startswith(prefix) and t in (task, None)), _NO_RULES)
+
 
 # Clips made at a whole number of seconds come out a few frames longer.
 _TOLERANCE = 0.2
@@ -41,21 +59,51 @@ def edit_parameters(
     model: str, constraints: Dict[str, Any], chosen: Dict[str, Any], source_duration: Optional[float],
 ) -> Tuple[Dict[str, Any], List[str]]:
     """``(payload fields, ignored settings)`` for editing a source of this length."""
-    params: Dict[str, Any] = {}
+    lengths = constraints.get("supported_durations") or []
+    rules = _rules(model, "edit")
+    # An edit is as long as its source, so it cannot exceed what the model makes.
+    most = rules.max_source or (max(lengths) if lengths else None)
+    _check_length(model, constraints, source_duration, most)
+    params, ignored = _settings(rules, constraints, chosen)
     if "edit" in (constraints.get("supported_tasks") or []):
         params["task"] = "edit"
-    chosen = {name: chosen[name] for name in _SETTINGS if chosen.get(name) is not None}
+    if rules.needs_duration and "duration" not in params:
+        if not source_duration:
+            raise _refuse("The length of the source video is unknown; this model needs a duration.")
+        # Rounded up, or the end of the source would be cut off.
+        seconds = max(1, math.ceil(source_duration - _TOLERANCE))
+        params["duration"] = min((n for n in lengths if n >= seconds), default=max(lengths, default=seconds))
+    return params, ignored
 
-    if model.startswith(_XAI):
-        _check_length(source_duration, _XAI_MAX_SECONDS, model)
-        return params, list(chosen)
-    if model.startswith(_MUSE):
-        _check_length(source_duration, _MUSE_MAX_SECONDS, model)
 
+def extend_parameters(
+    model: str, constraints: Dict[str, Any], chosen: Dict[str, Any], source_duration: Optional[float],
+) -> Tuple[Dict[str, Any], List[str]]:
+    """The same for continuing it. Only for models that list the task."""
+    rules = _rules(model, "extend")
+    _check_length(model, constraints, source_duration, rules.max_source)
+    params, ignored = _settings(rules, constraints, chosen)
+    lengths = [n for n in constraints.get("supported_durations") or [] if n <= (rules.max_segment or n)]
+    if "duration" in params and params["duration"] not in lengths:
+        ignored.append("duration")
+        del params["duration"]
+    if "duration" not in params and lengths:
+        # Always said, so the price is known and the result can be told apart
+        # from one that contains the source.
+        params["duration"] = min((n for n in lengths if n >= 5), default=max(lengths))
+    return {**params, "task": "extend"}, ignored
+
+
+def _settings(rules: _Rules, constraints: Dict[str, Any], chosen: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+    params: Dict[str, Any] = {}
     ignored = []
-    for name, value in chosen.items():
-        allowed = constraints.get(_SETTINGS[name])
-        if name == "duration" and allowed:
+    for name, listed_as in _SETTINGS.items():
+        value, allowed = chosen.get(name), constraints.get(listed_as)
+        if value is None:
+            continue
+        if name not in rules.settings:
+            value = None
+        elif name == "duration" and allowed:
             # Never bent to the nearest length: that would be another order.
             value = int(value) if value in allowed else None
         elif isinstance(allowed, list):
@@ -64,52 +112,50 @@ def edit_parameters(
             params[name] = value
         else:
             ignored.append(name)
-
-    if model.startswith(_OMNI):
-        lengths = constraints.get("supported_durations") or []
-        if lengths:
-            _check_length(source_duration, max(lengths), model)
-        if "duration" not in params:
-            if not source_duration:
-                raise _refuse("The length of the source video is unknown; this model needs a duration.")
-            # Rounded up, or the end of the source would be cut off.
-            seconds = max(1, math.ceil(source_duration - _TOLERANCE))
-            params["duration"] = min((n for n in lengths if n >= seconds), default=max(lengths, default=seconds))
     return params, ignored
 
 
+def already_joined(result: Optional[float], source: Optional[float], segment: Optional[float]) -> bool:
+    """Whether a continuation came back with its source in front. Providers
+    differ and none says so in the catalogue, but the lengths tell."""
+    if not (result and source and segment):
+        return False
+    return abs(result - (source + segment)) < abs(result - segment)
+
+
 def refuse_unusable_images(model: str, constraints: Dict[str, Any], images: int) -> None:
-    kinds = constraints.get("input_modalities")
-    if images and isinstance(kinds, list) and "image" not in {k.get("type") for k in kinds if isinstance(k, dict)}:
-        raise _refuse(f"{model} takes no reference images or characters when it edits a video.")
+    if images and publishes_inputs(constraints) and input_modality(constraints, "image") is None:
+        raise _refuse(f"{model} takes no reference images or characters.")
 
 
-def _check_length(seconds: Optional[float], most: float, model: str) -> None:
-    if seconds and seconds > most + _TOLERANCE:
-        raise _refuse(f"{model} edits videos of up to {most:g} s; this one has {seconds:.1f} s.")
+def _check_length(model: str, constraints: Dict[str, Any], seconds: Optional[float], most: Optional[float]) -> None:
+    published = (input_modality(constraints, "video") or {}).get("max_duration_seconds")
+    if isinstance(published, dict) and published.get("value"):
+        most = float(published["value"])
+    if seconds and most and seconds > most + _TOLERANCE:
+        raise _refuse(f"{model} takes videos of up to {most:g} s; this one has {seconds:.1f} s.")
 
 
 def needs_conversion(model: str) -> bool:
-    return model.startswith(_MUSE)
+    return bool(_rules(model, None).sizes)
 
 
-def _muse_size(width: Optional[int], height: Optional[int]) -> Tuple[int, int]:
+def _fitting_size(model: str, width: Optional[int], height: Optional[int]) -> Tuple[int, int]:
     if width and height:
-        for size in _MUSE_SIZES:
+        for size in _rules(model, None).sizes:
             if abs((width / height) / (size[0] / size[1]) - 1) <= 0.02:
                 return size
-    raise _refuse(
-        f"This model edits videos in 16:9, 9:16, 4:3, 3:4, 1:1 or 21:9; this one is {width}x{height}."
-    )
+    sizes = ", ".join(f"{w}x{h}" for w, h in _rules(model, None).sizes)
+    raise _refuse(f"{model} takes videos in the shape of {sizes}; this one is {width}x{height}.")
 
 
-def conversion_command(info: Dict[str, Any], source: str, output: str) -> List[str]:
-    """Exactly 24 pictures a second in one of the six sizes Muse accepts."""
-    width, height = _muse_size(info.get("width"), info.get("height"))
+def conversion_command(model: str, info: Dict[str, Any], source: str, output: str) -> List[str]:
+    """Exactly 24 pictures a second in one of the sizes the model accepts."""
+    width, height = _fitting_size(model, info.get("width"), info.get("height"))
     return [
         "ffmpeg", "-nostdin", "-y", *ff.INPUT_GUARD, "-i", source, "-map", "0:v:0", "-map", "0:a:0?",
         "-vf", f"scale={width}:{height},setsar=1,fps=24", "-video_track_timescale", "24000",
-        "-t", f"{_MUSE_MAX_SECONDS:g}",
+        "-t", f"{_rules(model, None).max_source:g}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", output,
     ]

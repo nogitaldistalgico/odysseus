@@ -474,6 +474,19 @@ def test_a_length_the_model_never_listed_is_not_trusted(payload, source, usd):
     assert video_cost_ceiling({"duration_seconds": "0.1"}, payload, source_duration=source)["usd"] == usd
 
 
+def test_the_published_default_resolution_counts():
+    skus = {"duration_seconds_480p": "0.05", "duration_seconds_720p": "0.1", "duration_seconds_1080p": "0.2"}
+    args = dict(supported_durations=[4])
+    assert video_cost_ceiling(skus, {"duration": 4}, **args)["usd"] == pytest.approx(0.8)
+    assert video_cost_ceiling(skus, {"duration": 4}, default_resolution="720p", **args)["usd"] == pytest.approx(0.4)
+
+
+def test_an_extension_may_bill_its_source_too():
+    payload = {"task": "extend", "duration": 5}
+    assert video_cost_ceiling({"duration_seconds": "0.1"}, payload, source_duration=6)["usd"] == pytest.approx(1.1)
+    assert video_cost_ceiling({"duration_seconds": "0.1"}, payload)["usd"] is None
+
+
 def test_an_open_price_names_the_published_span():
     result = estimate_image_cost([{"pricing": [_image(0.03, "1k"), _image(0.075, "2k")]}], model=MODEL)
     assert result["usd"] is None and result["usd_range"] == [0.03, 0.075]
