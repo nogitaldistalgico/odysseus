@@ -1,0 +1,230 @@
+"""Joining clips and taking stills. The tests marked ``needs_ffmpeg`` render
+real files; the others check what ffmpeg is told and who may use what."""
+import asyncio
+import json
+import shutil
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+import routes.studio.studio_clips as clips
+import routes.studio.studio_ffmpeg as ff
+import routes.studio.studio_requests as rq
+import routes.studio.studio_routes as sr
+from core.database import Base, ModelEndpoint, StudioMedia, StudioRequest
+
+RID = "film-00001"
+needs_ffmpeg = pytest.mark.skipif(
+    not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="ffmpeg is not installed")
+
+
+def _request(user="alice"):
+    return SimpleNamespace(state=SimpleNamespace(current_user=user), app=SimpleNamespace(state=SimpleNamespace()))
+
+
+def _body(response):
+    return response if isinstance(response, dict) else json.loads(response.body)
+
+
+@pytest.fixture
+def studio(monkeypatch, tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path}/studio.db")
+    Base.metadata.create_all(bind=engine, tables=[
+        ModelEndpoint.__table__, StudioMedia.__table__, StudioRequest.__table__])
+    Session = sessionmaker(bind=engine)
+    media = tmp_path / "media"
+    media.mkdir()
+    db = Session()
+    for name, owner, kind, status in (
+        ("stv_a", "alice", "video", "completed"), ("stv_b", "alice", "video", "completed"),
+        ("stv_bob", "bob", "video", "completed"), ("st_pic", "alice", "photo", "completed"),
+        ("stv_wait", "alice", "video", "pending"),
+    ):
+        (media / f"{name}.mp4").write_bytes(b"x")
+        db.add(StudioMedia(id=name, filename=f"{name}.mp4", owner=owner, media_type=kind, job_status=status))
+    db.commit()
+    db.close()
+    monkeypatch.setattr(sr, "SessionLocal", Session)
+    monkeypatch.setattr(sr, "STUDIO_MEDIA_DIR", str(media))
+    monkeypatch.setattr(sr, "STUDIO_THUMBNAIL_DIR", str(tmp_path / "thumbs"))
+    monkeypatch.setattr(sr, "_local_photo_jobs", {})
+    monkeypatch.setattr(rq, "_running", {})
+    return SimpleNamespace(media=media, session=Session)
+
+
+@pytest.fixture
+def fake_ffmpeg(monkeypatch, studio):
+    state = SimpleNamespace(commands=[], probes=[], code=0, gate=None)
+
+    async def info(path, input_options=()):
+        state.probes.append((path, input_options))
+        return {"duration": 4.0, "width": 1280, "height": 720, "fps": 24.0, "has_audio": True}
+
+    async def run(command):
+        state.commands.append(command)
+        if state.gate is not None:
+            await state.gate.wait()
+        if state.code == 0:
+            open(command[-1], "wb").write(b"film")
+        return state.code, "log with /private/paths"
+
+    async def frame(path, at):
+        state.commands.append(at)
+        return b"png"
+
+    monkeypatch.setattr(ff, "is_ffmpeg_available", lambda: True)
+    monkeypatch.setattr(ff, "get_video_info", info)
+    monkeypatch.setattr(ff, "_run_ffmpeg", run)
+    monkeypatch.setattr(ff, "extract_frame_at", frame)
+    return state
+
+
+async def _concat(user="alice", **fields):
+    return await clips.concat(_request(user), clips.ConcatRequest(**{"clip_ids": ["stv_a", "stv_b"], **fields}))
+
+
+async def _finish():
+    await asyncio.gather(*[job[0] for job in list(sr._local_photo_jobs.values())])
+
+
+async def test_a_film_is_a_job_and_a_repeat_renders_nothing(studio, fake_ffmpeg):
+    first = _body(await _concat(client_request_id=RID))
+    assert first["job_status"] == "pending" and first["source_media_ids"] == ["stv_a", "stv_b"]
+    await _finish()
+    again = _body(await _concat(client_request_id=RID))
+    assert (again["id"], again["job_status"], again["duration"]) == (first["id"], "completed", 4.0)
+    assert len(fake_ffmpeg.commands) == 1
+
+
+async def test_the_background_sweep_leaves_a_running_film_alone(studio, fake_ffmpeg):
+    fake_ffmpeg.gate = asyncio.Event()
+    film = _body(await _concat())
+    assert await sr.finalize_video_job(film["id"]) is False
+    job = sr._local_photo_jobs.pop(film["id"])[0]  # a restart
+    assert await sr.finalize_video_job(film["id"]) is True
+    lost = await sr.check_video_job(_request(), film["id"])
+    assert (lost["job_status"], lost["retryable"]) == ("failed", True)
+    job.cancel()
+
+
+async def test_a_failed_film_leaves_no_file_and_no_log(studio, fake_ffmpeg):
+    fake_ffmpeg.code = 1
+    film = _body(await _concat())
+    await _finish()
+    failed = await sr.check_video_job(_request(), film["id"])
+    assert failed["job_status"] == "failed" and "/private" not in failed["error"]
+    assert not list(studio.media.glob(f"{film['id']}*"))
+
+
+async def test_music_is_probed_under_the_same_guard(studio, fake_ffmpeg):
+    await _concat(audio_id="stv_b", clip_ids=["stv_a"])
+    path, options = fake_ffmpeg.probes[1]
+    assert path.endswith("stv_b.mp4") and "-format_whitelist" in options
+    await _finish()
+
+
+@pytest.mark.parametrize("ids", [["stv_bob"], ["stv_a", "nope"], ["st_pic"], ["stv_wait"]])
+async def test_only_own_finished_videos_can_be_used(studio, fake_ffmpeg, ids):
+    with pytest.raises(HTTPException):
+        await _concat(clip_ids=ids)
+    with pytest.raises(HTTPException):
+        await clips.frames(_request(), clips.FramesRequest(source_id=ids[-1]))
+    with pytest.raises(HTTPException):
+        await _concat(audio_id="stv_bob")
+    assert fake_ffmpeg.commands == []
+
+
+CLIP = {"path": "a.mp4", "width": 1281, "height": 720, "fps": 24.0, "duration": 4.0, "has_audio": True}
+
+
+def _graph(command):
+    return command[command.index("-filter_complex") + 1]
+
+
+def test_clips_without_sound_get_silence_so_later_ones_stay_in_sync():
+    graph = _graph(clips.concat_command([CLIP, {**CLIP, "has_audio": False, "duration": 2.5}], "o.mp4"))
+    assert "anullsrc=r=48000:cl=stereo,atrim=duration=2.500" in graph and "concat=n=2:v=1:a=1" in graph
+    assert "scale=1280:720" in graph
+
+
+def test_music_ends_with_the_film():
+    command = clips.concat_command([CLIP, CLIP], "o.mp4", audio="m.mp3", audio_volume=0.3, fade_out=2)
+    assert "atrim=duration=8.000,afade=t=out:st=6.000:d=2" in _graph(command) and "amix" in _graph(command)
+    muted = clips.concat_command([CLIP], "o.mp4", audio="m.mp3", clip_volume=0)
+    assert "amix" not in _graph(muted) and muted[muted.index("-map", muted.index("-map") + 1) + 1] == "[music]"
+    assert "-c:a" not in clips.concat_command([{**CLIP, "has_audio": False}], "o.mp4")
+
+
+def test_every_input_is_limited_to_real_files():
+    command = clips.concat_command([CLIP, CLIP], "o.mp4", audio="m.mp3")
+    assert command.count("-protocol_whitelist") == command.count("-format_whitelist") == command.count("-i") == 3
+    assert not {"hls", "concat"} & set(command[command.index("-format_whitelist") + 1].split(","))
+
+
+@pytest.mark.parametrize(("times", "count", "expected"), [
+    (None, 4, [0.5, 1.5, 2.5, 3.5]), ([3, 1, 1, 99], 1, [1, 3, 3.9]), ([0], 1, [0]),
+])
+def test_frame_times(times, count, expected):
+    assert clips.frame_times(4.0, times, count) == expected
+
+
+def test_impossible_times_are_refused():
+    for bad in ([-1], [float("nan")], [float("inf")]):
+        with pytest.raises(HTTPException):
+            clips.frame_times(4.0, bad, 1)
+
+
+async def test_frames_stay_out_of_the_library_and_are_made_once(studio, fake_ffmpeg):
+    order = clips.FramesRequest(source_id="stv_a", times=[1, 2])
+    first = await clips.frames(_request(), order)
+    assert await clips.frames(_request(), order) == first and fake_ffmpeg.commands == [1, 2]
+    ids = {f["media_id"] for f in first["frames"]}
+    assert all(i.startswith("st_") for i in ids)
+    library = {m["id"] for m in sr.studio_library(_request(), offset=0, limit=100)["media"]}
+    assert "stv_a" in library and not library & ids
+    assert sr._resolve_media_path(first["frames"][0]["media_id"], "alice")
+    with pytest.raises(HTTPException):
+        sr._resolve_media_path(first["frames"][0]["media_id"], "bob")
+
+
+def _make(path, *args):
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *args, str(path)], check=True)
+
+
+@needs_ffmpeg
+async def test_real_clips_of_different_shape_and_sound_join(studio):
+    _make(studio.media / "stv_a.mp4", "-f", "lavfi", "-i", "color=red:s=320x180:r=24:d=2",
+          "-f", "lavfi", "-i", "sine=440:d=2", "-shortest", "-pix_fmt", "yuv420p")
+    _make(studio.media / "stv_b.mp4", "-f", "lavfi", "-i", "color=blue:s=180x320:r=30:d=1", "-pix_fmt", "yuv420p")
+    _make(studio.media / "music.wav", "-f", "lavfi", "-i", "sine=220:d=10")
+    db = studio.session()
+    db.add(StudioMedia(id="st_music", filename="music.wav", owner="alice", media_type="audio"))
+    db.commit()
+    db.close()
+    film = _body(await _concat(audio_id="st_music", audio_volume=0.3, audio_fade_out=1))
+    await _finish()
+    done = await sr.check_video_job(_request(), film["id"])
+    assert done["job_status"] == "completed", done["error"]
+    assert (done["width"], done["height"]) == (320, 180) and done["duration"] == pytest.approx(3, abs=0.15)
+    assert (await ff.get_video_info(str(studio.media / done["filename"])))["has_audio"]
+    stills = (await clips.frames(_request(), clips.FramesRequest(source_id=film["id"], times=[1, 2.5])))["frames"]
+    from PIL import Image
+    colours = [Image.open(studio.media / f"{s['media_id']}.png").convert("RGB").getpixel((160, 90)) for s in stills]
+    assert colours[0][0] > 200 > colours[0][2] and colours[1][2] > 200 > colours[1][0]
+
+
+@needs_ffmpeg
+async def test_a_playlist_posing_as_music_is_refused(studio):
+    _make(studio.media / "stv_a.mp4", "-f", "lavfi", "-i", "color=red:s=320x180:d=1", "-pix_fmt", "yuv420p")
+    _make(studio.media / "secret.wav", "-f", "lavfi", "-i", "sine=220:d=1")
+    trap = studio.media / "trap.mp3"
+    trap.write_text(f"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n{studio.media / 'secret.wav'}\n#EXT-X-ENDLIST\n")
+    command = clips.concat_command(
+        [{**CLIP, "path": str(studio.media / "stv_a.mp4"), "duration": 1.0, "has_audio": False}],
+        str(studio.media / "out.mp4"), audio=str(trap))
+    assert (await ff._run_ffmpeg(command))[0] != 0
+    assert not await ff.get_video_info(str(trap), tuple(clips._INPUT_GUARD))

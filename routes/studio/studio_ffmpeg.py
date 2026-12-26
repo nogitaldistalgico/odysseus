@@ -16,7 +16,7 @@ def is_ffmpeg_available() -> bool:
     """Check whether ffmpeg and ffprobe are available on PATH."""
     return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 
-async def get_video_info(video_path: str) -> dict:
+async def get_video_info(video_path: str, input_options: tuple = ()) -> dict:
     """Read video metadata using ffprobe."""
     if not is_ffmpeg_available():
         logger.warning("ffprobe is not available")
@@ -24,7 +24,7 @@ async def get_video_info(video_path: str) -> dict:
 
     cmd = [
         "ffprobe", "-v", "quiet", "-print_format", "json",
-        "-show_format", "-show_streams", video_path
+        "-show_format", "-show_streams", *input_options, video_path
     ]
     
     try:

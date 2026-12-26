@@ -80,15 +80,26 @@ Tests: `tests/test_studio_paid_requests.py`.
 
 ## Media Studio: Bildbearbeitung direkt bei Google
 
-`POST /api/studio/image-ops` ändert einen Bildbereich unter einer Maske (`inpaint`) oder skaliert hoch (`upscale`, 2K bis 8K) mit `gemini-nano-banana-3` über die Gemini-API, denn OpenRouter bietet beides nicht an. Immer ein Job, `client_request_id` ist Pflicht. Code: `routes/studio/studio_image_ops.py` (Ablauf), `routes/studio/studio_google.py` (Format, Grenzen, Kosten).
+`POST /api/studio/image-ops` nutzt `gemini-nano-banana-3` direkt über die Gemini-API für das, was OpenRouter nicht anbietet: Bereich unter einer Maske ändern (`inpaint`), hochskalieren (`upscale`, 2K bis 8K), freistellen (`cutout`), in 3 bis 6 Ebenen zerlegen (`layers`), in SVG umwandeln (`vectorize`). Immer ein Job, `client_request_id` ist Pflicht. Code: `routes/studio/studio_image_ops.py` (Ablauf), `routes/studio/studio_google.py` (Format, Grenzen, Kosten).
 
 - Schlüssel: ein Endpunkt mit `generativelanguage.googleapis.com` unter Settings -> Models.
 - Maske: PNG, weiß wird geändert, gleiches Seitenverhältnis wie die Vorlage. Außerhalb der Maske bleibt jedes Pixel erhalten (`keep_unmasked`).
+- Ebenen und SVG sind eigene Medien, stehen in `outputs` am Hauptbild und nicht in der Bibliothek. Das Hauptbild zeigt alle Ebenen übereinander bzw. die Vorschau des SVG. SVG-Dateien gibt es nur als Download mit gesperrten Skripten.
 - Vorlagen gehen in voller Größe raus. Was Google ablehnen oder umsonst berechnen würde, wird vorher mit 422 abgewiesen.
 - Monatsgrenze für alle Konten zusammen: `ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD`, Standard 10, 0 schaltet ab. Laufende und möglicherweise berechnete Aufträge zählen mit. `GET /api/studio/image-ops` zeigt Verfügbarkeit, Grenze und Verbrauch.
 - Preis vorab: `estimate-cost` mit `operation`.
 
 Tests: `tests/test_studio_google.py`, `tests/test_studio_image_ops.py`.
+
+## Media Studio: Clips verbinden und Einzelbilder
+
+Beides läuft mit ffmpeg auf dem Server und kostet nichts. Code: `routes/studio/studio_clips.py`.
+
+- `POST /api/studio/concat`: bis zu 30 eigene Videos in einer Reihenfolge, das erste gibt Bildgröße und Bildrate vor. `audio_id` legt eine eigene Tonspur darunter (`audio_volume`, `audio_fade_out`), `clip_volume` regelt den Ton der Clips. Läuft als Job, Abfrage über `/api/studio/jobs/{id}`.
+- `POST /api/studio/frames`: Einzelbilder an bis zu 24 Zeitmarken (`times`) oder gleichmäßig verteilt (`count`). Die Bilder sind eigene Medien außerhalb der Bibliothek, derselbe Zeitpunkt wird nur einmal erzeugt.
+- ffmpeg öffnet nur echte Mediencontainer von der Platte, keine Playlists und keine Netzadressen.
+
+Tests: `tests/test_studio_clips.py`. Zwei davon brauchen ein installiertes ffmpeg.
 
 ## Media Studio: Referenzbilder
 

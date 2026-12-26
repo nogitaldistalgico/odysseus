@@ -1959,6 +1959,16 @@ async def finalize_video_job(media_id: str) -> bool:
             if m.job_status in ("completed", "failed"):
                 return True
 
+            if m.generation_mode == "concat":
+                # Rendered here by studio_clips; there is nobody to poll.
+                if media_id in _local_photo_jobs:
+                    return False
+                m.job_status = "failed"
+                m.error = "Interrupted: the server restarted while this film was being joined."
+                m.error_code = "local_failed"
+                db.commit()
+                return True
+
             # A failed cloud video may still have been billed; a local one is free.
             failed_code = "local_failed" if is_local_model_id(m.model) else "provider_error"
             poll_url = _poll_url_for(m.job_id)
@@ -2897,5 +2907,6 @@ async def generate_magic_prompt(request: Request, req: MagicPromptRequest):
         db.close()
 
 
-# The image operations register themselves on this router.
+# These register themselves on this router.
+import routes.studio.studio_clips  # noqa: E402,F401
 import routes.studio.studio_image_ops  # noqa: E402,F401
