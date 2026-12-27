@@ -186,6 +186,18 @@ async def test_layers_come_with_small_previews_and_frames(studio):
         sr.get_studio_thumbnail(_request("bob"), name)
 
 
+async def test_layers_carry_their_names_only_if_all_came(studio):
+    names = {"operation": "layers", "mask_id": None, "prompt": "", "layer_names": ["ship", "astronaut"]}
+    studio.answer = _answer(_png(), _object((0, 0, 9, 9)), _object((9, 9, 20, 20)))
+    await _op(**names)
+    assert [o["name"] for o in (await _finish())["media"]["outputs"]] == [None, "ship", "astronaut"]
+    studio.answer = _answer(_png(), _object((0, 0, 9, 9)))
+    await _op(client_request_id="order-0002", **names)
+    assert [o["name"] for o in (await _finish("order-0002"))["media"]["outputs"]] == [None, None]
+    refused = await _op(client_request_id="order-0003", **names, layer_count=6)
+    assert _body(refused)["error_code"] == "invalid_request" and len(studio.posts) == 2
+
+
 async def test_a_failed_preview_costs_no_layer(studio, monkeypatch):
     def broken(*args):
         raise OSError("disk full")

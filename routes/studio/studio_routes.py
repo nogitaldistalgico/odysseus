@@ -628,7 +628,7 @@ class CostEstimateRequest(BaseModel):
     operation: Optional[Literal["inpaint", "upscale", "cutout", "layers", "vectorize", "edit_video", "extend_video",
                                 "speech", "music"]] = None
     source_video_id: Optional[str] = None  # edit_video, extend_video: its length counts
-    layer_count: int = Field(default=4, ge=3, le=6)
+    layer_count: Optional[int] = Field(default=None, ge=3, le=6)  # left open, 6 count
     prompt: str = ""  # speech: the text
 
 

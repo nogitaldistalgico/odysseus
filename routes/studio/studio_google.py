@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import math
 import re
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import routes.studio.studio_pricing as pricing
 from routes.studio.studio_requests import StudioError
+
+logger = logging.getLogger(__name__)
 
 GOOGLE_HOST = "generativelanguage.googleapis.com"
 GOOGLE_MODEL = "gemini-nano-banana-3"
@@ -32,8 +35,9 @@ GOOGLE_URL = f"https://{GOOGLE_HOST}/v1beta/models/{GOOGLE_MODEL}:generateConten
 CATALOGUE_ID = f"google/{GOOGLE_MODEL}"
 IMAGE_TOKENS = {size.upper(): tokens for size, tokens in pricing.IMAGE_TOKENS[CATALOGUE_ID].items()}
 INPUT_IMAGE_TOKENS = pricing.REFERENCE_TOKENS[CATALOGUE_ID]
-# Layers think at the highest level.
-_LAYER_THINKING = 4 * pricing.THINKING_ALLOWANCE
+# Layers think at the highest level; the first real order took about 12,000 tokens.
+_LAYER_THINKING = 20 * pricing.THINKING_ALLOWANCE
+MAX_LAYERS = 6  # with the background
 _SVG_IMAGES = 6
 
 
@@ -81,6 +85,9 @@ MAX_REFERENCES = 12  # 14 images in all, and the source and its mask are two
 _EDIT_MAX_PIXELS = 2048 * 2048
 _UPSCALE_MAX_PIXELS = 8192 * 8192
 PREVIEW_SIDE = 1024
+# Mean difference (0-255) between layers and source above which they do not lie
+# on each other. The first real set had 11, and 50 once moved by a tenth.
+_MISPLACED = 30
 _MASK_MAX_PIXELS = 4096 * 4096
 _MIME = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 _BLOCKED = {
@@ -98,7 +105,7 @@ class GoogleOrder(NamedTuple):
 
 
 def estimate(
-    operation: str, image_size: str, input_images: int, prompt: str = "", layer_count: int = 4,
+    operation: str, image_size: str, input_images: int, prompt: str = "", layer_count: Optional[int] = None,
     catalogue: Catalogue = DEFAULTS,
 ) -> Dict[str, Any]:
     """The most one order should cost in USD. Google publishes every price but
@@ -107,7 +114,7 @@ def estimate(
     # must not lower what an order is allowed to cost here.
     catalogue = Catalogue(*map(max, catalogue[:4], DEFAULTS[:4]), catalogue.aspect_ratios)
     # The model does not always keep to the number of layers: one spare.
-    images = {"layers": layer_count + 1, "vectorize": _SVG_IMAGES}.get(operation, 1)
+    images = {"layers": (layer_count or MAX_LAYERS) + 1, "vectorize": _SVG_IMAGES}.get(operation, 1)
     text = {"upscale": 0, "layers": _LAYER_THINKING, "vectorize": catalogue.max_text_tokens}.get(
         operation, pricing.THINKING_ALLOWANCE)
     usd = images * IMAGE_TOKENS[image_size] * catalogue.image_usd + input_images * INPUT_IMAGE_TOKENS * catalogue.input_usd
@@ -275,7 +282,7 @@ def _whole_image_order(
                 **generation,
             },
         },
-        estimate(operation, size, 1, text, layer_count, catalogue),
+        estimate(operation, size, 1, text, layer_count, catalogue), image,
     )
 
 
@@ -293,15 +300,38 @@ def build_cutout(
 
 
 def build_layers(
-    source: bytes, prompt: str, image_size: Optional[str], layer_count: int, catalogue: Catalogue = DEFAULTS,
+    source: bytes, prompt: str, image_size: Optional[str], layer_count: Optional[int] = None,
+    catalogue: Catalogue = DEFAULTS, names: Optional[List[str]] = None,
 ) -> GoogleOrder:
-    # There is no field for layers; Google documents this wording.
+    """*layer_count* includes the background; left open, the model decides.
+    *names* are what goes on the layers above it, from back to front."""
+    names = [" ".join(n.split()) for n in names or []]
+    if names and not all(names):
+        raise _refuse("A layer name is empty.")
+    if names and layer_count not in (None, len(names) + 1):
+        raise _refuse(f"{len(names)} layer_names and the background make {len(names) + 1} layers, not {layer_count}.")
+    count = len(names) + 1 if names else layer_count
+    if count:
+        split = f"Decompose this image into {count} separate full-canvas registered layers."
+    else:
+        split = (f"Decompose this image into as many separate full-canvas registered layers as it sensibly has, "
+                 f"at least 3 and at most {MAX_LAYERS} including the background.")
+    # There is no field for layers; Google documents this wording and advises
+    # to name the parts and to forbid moving them. The first real order left
+    # out the ground, hence the rest.
+    above = (
+        f"The other {len(names)}, from back to front, one layer each: "
+        + "; ".join(f"{i}. {n}" for i, n in enumerate(names, 1)) + "."
+        if names else "Each further one shows a single foreground element, ordered from back to front."
+    )
     return _whole_image_order(
         "layers", source,
-        f"Decompose this image into {layer_count} separate full-canvas registered layers. The first is the complete "
-        "background with every removed object filled in. Each further one shows a single foreground element at its "
-        "original position with everything else transparent, ordered from back to front.",
-        prompt, image_size, {}, catalogue, layer_count, thinkingConfig={"thinkingLevel": "HIGH"},
+        f"{split} The first is the complete opaque background with every removed object filled in. {above} "
+        "Everything else on such a layer is transparent. Keep every element at its original position, size and "
+        "colours; do not re-center, enlarge, crop or restyle anything. Everything in the image belongs to the "
+        "background or to exactly one layer, also ground, haze and light, so that the stacked layers give the "
+        "original image. Paint a layer completely where another one stands in front of it.",
+        prompt, image_size, {}, catalogue, count or MAX_LAYERS, thinkingConfig={"thinkingLevel": "HIGH"},
     )
 
 
@@ -390,25 +420,122 @@ def single(outputs: List[Tuple[str, bytes]]) -> Result:
     raise StudioError(502, "Google returned no picture.", "provider_error")
 
 
-def stack_layers(outputs: List[Tuple[str, bytes]]) -> Result:
-    """Every layer as it came, and all of them stacked as the main image."""
+def _fill_around(values, known):
+    """*values* (h, w, 3) where *known* (h, w) is 1, elsewhere a smooth
+    continuation: averaged down to one pixel and back up again."""
+    import numpy as np
+    from PIL import Image
+    levels = [(values * known[..., None], known)]
+    while max(levels[-1][1].shape) > 1:
+        v, w = levels[-1]
+        height, width = w.shape
+        v = np.pad(v, ((0, height % 2), (0, width % 2), (0, 0)))
+        w = np.pad(w, ((0, height % 2), (0, width % 2)))
+        rows, columns = w.shape[0] // 2, w.shape[1] // 2
+        levels.append((v.reshape(rows, 2, columns, 2, 3).sum((1, 3)), w.reshape(rows, 2, columns, 2).sum((1, 3))))
+    filled = np.zeros((1, 1, 3), "float32")
+    for v, w in reversed(levels):
+        height, width = w.shape
+        above = np.stack([np.asarray(Image.fromarray(filled[..., c].astype("float32")).resize(
+            (width, height), Image.Resampling.BILINEAR)) for c in range(3)], -1)
+        share = np.clip(w, 0, 1)[..., None]
+        filled = v / np.maximum(w, 1e-6)[..., None] * share + above * (1 - share)
+    return filled
+
+
+def _small_size(size: Tuple[int, int]) -> Tuple[int, int]:
+    scale = min(1.0, PREVIEW_SIDE / max(size))
+    return max(1, round(size[0] * scale)), max(1, round(size[1] * scale))
+
+
+def repair_background(background, layers: list, source):
+    """The background with the source's own pixels wherever no layer covers it.
+
+    Google paints the background anew: colours drift, and what it put on no
+    layer is lost. Below the layers its painting stays, shifted to the colours
+    around it. *layers* are small copies (_small_size), from back to front.
+    None if the source cannot be laid over it."""
+    import numpy as np
+    from PIL import Image, ImageFilter
+    if not _is_opaque(source) or not layers:
+        return None
+    width, height = background.size
+    if not 0.99 <= (source.width / source.height) / (width / height) <= 1.01:
+        return None
+    small = _small_size(background.size)
+
+    def pixels(image):
+        return np.asarray(image.convert("RGB").resize(small, Image.Resampling.BOX), dtype="float32")
+
+    wanted, painted = pixels(source), pixels(background)
+    bare = np.ones(small[::-1], "float32")
+    distance = seen = 0.0
+    for layer in reversed(layers):
+        part = np.asarray(layer, dtype="float32")
+        alpha = part[..., 3] / 255
+        on_top = (alpha > 0.99) & (bare > 0.99)
+        distance += np.abs(part[..., :3] - wanted).max(-1)[on_top].sum()
+        seen += on_top.sum()
+        bare *= 1 - alpha
+    if seen and distance / seen > _MISPLACED:
+        logger.warning("Layers do not match their source (%.0f); background left as it came", distance / seen)
+        return None
+    busy = Image.fromarray((bare < 0.98).astype("uint8") * 255).filter(ImageFilter.MaxFilter(9))
+    free = 255 - np.asarray(busy)
+    if not free.any():
+        return None
+    shift = _fill_around(wanted - painted, (free > 0).astype("float32"))
+
+    # Strip by strip: at 8K the whole picture would take gigabytes.
+    result = background.convert("RGB")
+    source = source.convert("RGB")
+    if source.size != result.size:
+        source = source.resize(result.size, Image.Resampling.LANCZOS)
+    channels = [Image.fromarray(shift[..., c].astype("float32")) for c in range(3)]
+    mask = Image.fromarray(free).filter(ImageFilter.GaussianBlur(1)).resize(result.size, Image.Resampling.BILINEAR)
+    for top in range(0, height, 512):
+        bottom = min(height, top + 512)
+        area = (0, top * small[1] / height, small[0], bottom * small[1] / height)
+        moved = np.stack([np.asarray(c.resize(
+            (width, bottom - top), Image.Resampling.BILINEAR, box=area)) for c in channels], -1)
+        strip = (0, top, width, bottom)
+        toned = np.clip(np.asarray(result.crop(strip), dtype="float32") + moved, 0, 255).round().astype("uint8")
+        result.paste(Image.composite(source.crop(strip), Image.fromarray(toned), mask.crop(strip)), strip)
+    return result
+
+
+def stack_layers(outputs: List[Tuple[str, bytes]], source=None) -> Result:
+    """The background, repaired from *source*, every layer as it came, and all
+    of them stacked as the main image."""
     from PIL import Image
     images = [data for mime, data in outputs if mime != "image/svg+xml"]
-    canvas = None
-    for data in images:
+    if not images:
+        raise StudioError(502, "Google returned no layers.", "provider_error")
+
+    def _layer(data):
         try:
-            layer = _open(data, "layer", _UPSCALE_MAX_PIXELS)[0].convert("RGBA")
+            return _open(data, "layer", _UPSCALE_MAX_PIXELS)[0].convert("RGBA")
         except StudioError as e:
             # Google's answer, not the client's request: it was billed.
             raise StudioError(502, f"Google returned an unusable layer. {e.detail}", "provider_error")
-        if canvas is None:
-            canvas = layer
-        else:
-            if layer.size != canvas.size:
-                layer = layer.resize(canvas.size, Image.Resampling.LANCZOS)
-            canvas = Image.alpha_composite(canvas, layer)
-    if canvas is None:
-        raise StudioError(502, "Google returned no layers.", "provider_error")
+
+    # One at a time: six of them at 8K would take a gigabyte.
+    canvas = _layer(images[0])
+    if source is not None:
+        small = [_layer(data).resize(_small_size(canvas.size), Image.Resampling.BOX) for data in images[1:]]
+        try:
+            repaired = repair_background(canvas, small, source)
+        except Exception:
+            # Paid for: better as Google painted it than not at all.
+            logger.exception("Repairing the background failed")
+            repaired = None
+        if repaired is not None:
+            canvas, images[0] = repaired.convert("RGBA"), _png(repaired)
+    for data in images[1:]:
+        layer = _layer(data)
+        if layer.size != canvas.size:
+            layer = layer.resize(canvas.size, Image.Resampling.LANCZOS)
+        canvas = Image.alpha_composite(canvas, layer)
     return Result(_png(canvas), [("layer" if i else "background", data) for i, data in enumerate(images)])
 
 

@@ -12,7 +12,8 @@ import math
 import os
 import uuid
 from datetime import datetime
-from typing import Any, ClassVar, Dict, List, Literal, Optional, get_args
+from functools import partial
+from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional, get_args
 
 import httpx
 from fastapi import HTTPException, Request
@@ -46,7 +47,11 @@ class ImageOpRequest(PaidRequest):
     # except for inpaint, whose result always has the source's dimensions.
     image_size: Optional[Literal["1K", "2K", "4K", "8K"]] = None
     keep_unmasked: bool = True
-    layer_count: int = Field(default=4, ge=3, le=6)
+    # layers, both optional: how many with the background (else the model
+    # decides), or what goes on those above it, from back to front.
+    layer_count: Optional[int] = Field(default=None, ge=3, le=google.MAX_LAYERS)
+    layer_names: Optional[List[Annotated[str, Field(min_length=1, max_length=60)]]] = Field(
+        default=None, min_length=2, max_length=google.MAX_LAYERS - 1)
     # A repeat gets the pending item instead of waiting for the result.
     wait: ClassVar[bool] = False
 
@@ -121,7 +126,7 @@ def _build(user, req: ImageOpRequest, catalogue: google.Catalogue) -> google.Goo
     if req.operation == "cutout":
         return google.build_cutout(source, req.prompt, req.image_size, catalogue)
     if req.operation == "layers":
-        return google.build_layers(source, req.prompt, req.image_size, req.layer_count, catalogue)
+        return google.build_layers(source, req.prompt, req.image_size, req.layer_count, catalogue, req.layer_names)
     if req.operation == "vectorize":
         return google.build_vectorize(source, req.prompt, req.image_size, catalogue)
     if req.image_size:
@@ -185,7 +190,9 @@ async def _generate(
         )
     data = resp.json()
     outputs = google.parse_outputs(data)
-    read = {"layers": google.stack_layers, "vectorize": google.split_vector}.get(req.operation, google.single)
+    read = {
+        "layers": partial(google.stack_layers, source=order.source), "vectorize": google.split_vector,
+    }.get(req.operation, google.single)
     async with _build_slot:
         image, extra = await asyncio.to_thread(read, outputs)
         if req.keep_unmasked and order.mask is not None:
@@ -194,11 +201,13 @@ async def _generate(
             except Exception:
                 # Paid for: better the image as Google sent it than none.
                 logger.exception("Restoring the unmasked area failed")
+    # By order, so only if as many came as were named.
+    names = req.layer_names if req.operation == "layers" and len(req.layer_names or []) == len(extra) - 1 else None
     # Files first; the rows follow in the commit that completes the main item.
-    for role, content in extra:
+    for index, (role, content) in enumerate(extra):
         part_id = f"st_{uuid.uuid4().hex[:12]}"
         filename = part_id + (".svg" if role == "vector" else studio._image_extension(content, None, None))
-        details: Dict[str, Any] = {}
+        details: Dict[str, Any] = {"name": names[index - 1] if names and index else None}
         parts.append((part_id, filename, role, details))
         try:
             with open(os.path.join(studio.STUDIO_MEDIA_DIR, filename), "wb") as f:
@@ -247,6 +256,6 @@ def _add_parts(db, main: StudioMedia, parts: List[tuple]) -> None:
             "media_id": part_id, "role": role, "index": index, "url": f"/api/studio/media/{filename}",
             "preview_url": f"/api/studio/thumbnail/{part.thumbnail}" if part.thumbnail else None,
             "width": part.width, "height": part.height, "bbox": details.get("bbox"),
-            "name": None,  # Google sends none
+            "name": details["name"],
         })
     main.outputs = json.dumps(outputs)

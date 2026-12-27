@@ -136,8 +136,84 @@ def test_layers_think_hard_and_leave_the_background_opaque():
     order = g.build_layers(_png(), "", "2K", 5)
     assert _config(order)["thinkingConfig"] == {"thinkingLevel": "HIGH"}
     assert "background" not in _config(order)["imageConfig"]  # TRANSPARENT would hollow out the first layer
-    assert "into 5 separate" in order.body["contents"][0]["parts"][1]["text"]
-    assert order.cost["usd"] > 5 * 1680 * 30e-6
+    text = order.body["contents"][0]["parts"][1]["text"]
+    assert "into 5 separate" in text and "ground" in text
+    assert order.cost["usd"] > 5 * 1680 * 30e-6 and order.source.size == (1024, 1024)
+
+
+def test_nobody_has_to_count_the_layers():
+    left_open = g.build_layers(_png(), "", "1K")
+    assert "at least 3 and at most 6" in left_open.body["contents"][0]["parts"][1]["text"]
+    assert left_open.cost == {**g.build_layers(_png(), "", "1K", 6).cost, "usd": left_open.cost["usd"]}
+    # The first real order cost 0.2917: the estimate has to hold.
+    assert left_open.cost["usd"] > 0.2917 and g.estimate("layers", "1K", 1)["usd"] > 0.2917
+    named = g.build_layers(_png(), "", "1K", names=["ground up to\nthe edge", "astronaut"])
+    text = named.body["contents"][0]["parts"][1]["text"]
+    assert "into 3 separate" in text and "1. ground up to the edge; 2. astronaut." in text
+    assert g.build_layers(_png(), "", "1K", 3, names=["a", "b"])
+    assert "not 5" in _refused(lambda: g.build_layers(_png(), "", "1K", 5, names=["a", "b"]))
+    assert "empty" in _refused(lambda: g.build_layers(_png(), "", "1K", names=["a", " "]))
+
+
+def _scene(size=(600, 400)):
+    """Sky over ground with a red block, and what came back for it: a
+    background without the ground, and the block alone."""
+    source = Image.new("RGB", size, (90, 90, 160))
+    source.paste((120, 90, 60), (0, size[1] // 2, *size))
+    block = (size[0] // 3, size[1] // 4, size[0] // 2, size[1] * 3 // 4)
+    source.paste((200, 0, 0), block)
+    layer = Image.new("RGBA", size, (0, 0, 0, 0))
+    layer.paste((200, 0, 0, 255), block)
+    return source, layer, block
+
+
+def _stacked(source, layer, background=(10, 10, 30)):
+    images = [Image.new("RGB", layer.size, background), layer]
+    outs = []
+    for image in images:
+        out = io.BytesIO()
+        image.save(out, "PNG")
+        outs.append(("image/png", out.getvalue()))
+    result = g.stack_layers(outs, source=source)
+    return (Image.open(io.BytesIO(result.main)).convert("RGB"),
+            Image.open(io.BytesIO(result.parts[0][1])).convert("RGB"), result.parts[0][1] != outs[0][1])
+
+
+@pytest.mark.parametrize("scale", [1, 4])
+def test_what_google_left_out_comes_back_from_the_source(scale):
+    source, _, _ = _scene()
+    _, layer, block = _scene((600 * scale, 400 * scale))
+    main, background, repaired = _stacked(source, layer)
+    assert repaired and main.size == layer.size
+    sky, ground = (50 * scale, 50 * scale), (50 * scale, 350 * scale)
+    for image in (main, background):
+        assert image.getpixel(sky) == (90, 90, 160) and image.getpixel(ground) == (120, 90, 60)
+    middle = ((block[0] + block[2]) // 2, 260 * scale)
+    assert main.getpixel(middle) == (200, 0, 0)
+    # Behind the block: no hole and no block, but the colours around it.
+    red, green, blue = background.getpixel(middle)
+    assert 80 < red < 135 and 75 < green < 105 and 50 < blue < 150
+
+
+def test_a_background_is_left_alone_when_the_source_does_not_fit():
+    source, layer, _ = _scene()
+    moved = Image.new("RGBA", layer.size, (0, 0, 0, 0))
+    moved.paste(layer, (-190, 0))
+    assert not _stacked(source, moved)[2]
+    assert not _stacked(source.resize((600, 500)), layer)[2]
+    assert not _stacked(source, Image.new("RGBA", layer.size, (200, 0, 0, 255)).resize(layer.size))[2]
+    see_through = source.convert("RGBA")
+    see_through.putpixel((0, 0), (0, 0, 0, 0))
+    assert not _stacked(see_through, layer)[2]
+
+
+def test_a_failed_repair_costs_nothing(monkeypatch):
+    def broken(*args):
+        raise MemoryError
+    monkeypatch.setattr(g, "repair_background", broken)
+    source, layer, _ = _scene()
+    main, _, repaired = _stacked(source, layer)
+    assert not repaired and main.getpixel((50, 350)) == (10, 10, 30)
 
 
 def test_a_vector_uses_its_own_task():
