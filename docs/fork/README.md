@@ -88,6 +88,8 @@ Tests: `tests/test_studio_paid_requests.py`.
 - Maske: PNG, weiß wird geändert, gleiches Seitenverhältnis wie die Vorlage. Außerhalb der Maske bleibt jedes Pixel erhalten (`keep_unmasked`).
 - Ebenen und SVG sind eigene Medien, stehen in `outputs` am Hauptbild und nicht in der Bibliothek. Das Hauptbild zeigt alle Ebenen übereinander bzw. die Vorschau des SVG. SVG-Dateien gibt es nur als Download mit gesperrten Skripten.
 - Jede Ebene in `outputs` hat eine kleine Vorschau mit Transparenz (`preview_url`, WebP, höchstens 1024 px), ihre Maße und in `bbox` den Rahmen des Sichtbaren (`[x, y, Breite, Höhe]` in Anteilen von 0 bis 1). Bei älteren Ergebnissen fehlen diese Felder.
+- `layers` ohne `layer_count` lässt das Modell entscheiden (3 bis 6 mit Hintergrund, geschätzt wird mit 6). `layer_names` nennt 2 bis 5 Teile von hinten nach vorn, ohne den Hintergrund. Kommen genau so viele zurück, stehen die Namen als `name` in `outputs`.
+- Google malt den Hintergrund neu und lässt dabei manchmal etwas weg. Wo keine Ebene liegt, setzt der Server deshalb die Originalpixel ein, darunter wird Googles Bild farblich angeglichen (`repair_background`). Liegen Ebenen und Vorlage nicht aufeinander, bleibt alles, wie es kam.
 - Vorlagen gehen in voller Größe raus. Was Google ablehnen oder umsonst berechnen würde, wird vorher mit 422 abgewiesen.
 - Monatsgrenze für alle Konten zusammen: `ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD`, Standard 10, 0 schaltet ab. Laufende und möglicherweise berechnete Aufträge zählen mit. `GET /api/studio/image-ops` zeigt Verfügbarkeit, Grenze und Verbrauch.
 - Preis vorab: `estimate-cost` mit `operation`.
