@@ -544,6 +544,20 @@ async def test_tokens_need_the_chat_scope(studio, call):
     assert exc.value.status_code == 403
 
 
+@pytest.mark.parametrize("fields", [{}, {"client_request_id": RID}, {"client_request_id": RID, "wait": False}])
+async def test_a_hidden_photo_is_only_missing_from_the_library(studio, fields):
+    def listed():
+        return [m["id"] for m in sr.studio_library(_request(), offset=0, limit=100)["media"]]
+    photo = _body(await _order(hidden=True, **fields))
+    await asyncio.gather(*[job[0] for job in list(sr._local_photo_jobs.values())])
+    done = await sr.check_video_job(_request(), photo["id"])
+    assert (done["job_status"], done["hidden"], done["is_active"]) == ("completed", True, True)
+    assert listed() == [] and sr.studio_library(_request(), offset=0, limit=100)["total"] == 0
+    assert sr._resolve_media_path(photo["id"], "alice")  # usable as the source of the next step
+    kept = await sr.update_studio_media(_request(), photo["id"], sr.MediaPatchRequest(hidden=False))
+    assert kept["hidden"] is False and listed() == [photo["id"]]
+
+
 def test_an_existing_database_gets_the_new_columns(monkeypatch, tmp_path):
     path = tmp_path / "old.db"
     with sqlite3.connect(path) as db:
@@ -556,4 +570,5 @@ def test_an_existing_database_gets_the_new_columns(monkeypatch, tmp_path):
     with sqlite3.connect(path) as db:
         columns = {row[1] for row in db.execute("PRAGMA table_info(studio_media)")}
         assert db.execute("SELECT id, cost_usd FROM studio_media").fetchall() == [("st_old", None)]
-    assert {"client_request_id", "error_code", "cost_usd", "cost_basis", "estimated_cost_usd", "source_media_ids"} <= columns
+    assert {"client_request_id", "error_code", "cost_usd", "cost_basis", "estimated_cost_usd", "source_media_ids",
+            "hidden"} <= columns

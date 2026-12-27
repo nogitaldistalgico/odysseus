@@ -70,6 +70,7 @@ def _media_to_dict(media: StudioMedia) -> Dict[str, Any]:
         "job_status": media.job_status,
         "is_active": media.is_active,
         "favorite": media.favorite,
+        "hidden": bool(media.hidden),
         "width": media.width,
         "height": media.height,
         "file_size": media.file_size,

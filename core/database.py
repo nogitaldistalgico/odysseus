@@ -603,6 +603,7 @@ class StudioMedia(TimestampMixin, Base):
     # that name their parent and stay out of the library.
     parent_media_id    = Column(String, nullable=True, index=True)
     outputs            = Column(Text, nullable=True)     # JSON list on the parent
+    hidden             = Column(Boolean, nullable=True)  # a step on the way: kept, but not listed
 
     __table_args__ = (
         Index('ix_studio_media_active', 'is_active', 'created_at'),
@@ -3182,6 +3183,7 @@ def _migrate_add_studio_media_columns():
             ("source_media_ids", "TEXT"),
             ("parent_media_id", "VARCHAR"),
             ("outputs", "TEXT"),
+            ("hidden", "BOOLEAN"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE studio_media ADD COLUMN {name} {ddl}")

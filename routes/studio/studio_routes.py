@@ -93,6 +93,9 @@ class PhotoGenRequest(PaidRequest):
     reference_quality: Optional[Literal["original"]] = None
     # False: answer at once with job_status "pending" and finish in the background.
     wait: bool = True
+    # A step on the way to a result: everything works as usual, but the library
+    # does not list it. PATCH media with hidden=false brings it in.
+    hidden: bool = False
 
 class VideoGenRequest(PaidRequest):
     prompt: str
@@ -864,6 +867,7 @@ def studio_library(
         try:
             q = db.query(StudioMedia).filter(
                 StudioMedia.is_active == True, StudioMedia.parent_media_id.is_(None),
+                StudioMedia.hidden.isnot(True),
             )
             if not include_audio:
                 q = q.filter(StudioMedia.media_type != "audio")
@@ -1074,6 +1078,7 @@ def get_studio_thumbnail(request: Request, filename: str):
 class MediaPatchRequest(BaseModel):
     favorite: Optional[bool] = None
     prompt: Optional[str] = None
+    hidden: Optional[bool] = None
 
 
 def _lookup_owned_media(db, media_id: str, user: Optional[str]):
@@ -1102,6 +1107,8 @@ async def _update_studio_media(request: Request, media_id: str, req: MediaPatchR
             m.favorite = req.favorite
         if req.prompt is not None:
             m.prompt = req.prompt[:8000]
+        if req.hidden is not None:
+            m.hidden = req.hidden
         db.commit()
         return _media_to_dict(m)
     finally:
@@ -1395,6 +1402,7 @@ async def _start_cloud_photo_job(db, req: PhotoGenRequest, target_model: str, us
     media = StudioMedia(
         id=media_id, filename=f"{media_id}.png", media_type="photo", prompt=req.prompt,
         model=target_model, owner=user, seed=req.seed, job_status="pending", generation_mode="generate",
+        hidden=req.hidden,
     )
     _set_sources(media, _photo_source_ids(db, req, user))
     stamp(media)
@@ -1548,6 +1556,7 @@ async def _start_local_photo_job(db, req: PhotoGenRequest, target_model: str, us
         seed=req.seed,
         job_status="pending",
         generation_mode="generate",
+        hidden=req.hidden,
     )
     _set_sources(media, _photo_source_ids(db, req, user))
     stamp(media)
@@ -1696,7 +1705,8 @@ async def _generate_photo(user, req: PhotoGenRequest):
             owner=user,
             seed=req.seed,
             generation_mode="generate",
-            file_size=os.path.getsize(filepath)
+            file_size=os.path.getsize(filepath),
+            hidden=req.hidden,
         )
         _set_sources(new_media, _photo_source_ids(db, req, user))
         _set_image_size(new_media, filepath)
