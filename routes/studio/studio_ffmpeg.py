@@ -7,8 +7,10 @@ import os
 import json
 import asyncio
 import logging
+import re
 import shutil
 import tempfile
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +169,18 @@ async def _run_ffmpeg(cmd: list, timeout: float = None) -> tuple:
             process.kill()
             await process.wait()
     return process.returncode, stderr.decode("utf-8", "replace")
+
+
+async def get_sound_length(path: str) -> Optional[float]:
+    """Seconds of sound in a file, by decoding it. What the container states
+    is a guess for some MP3s, and the length of the picture for a video."""
+    code, log = await _run_ffmpeg(
+        ["ffmpeg", "-nostdin", *INPUT_GUARD, "-i", path, "-map", "0:a:0", "-f", "null", "-"], timeout=300)
+    times = re.findall(r"time=(\d+):(\d+):(\d+\.?\d*)", log) if code == 0 else []
+    if not times:
+        return None
+    hours, minutes, seconds = times[-1]
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
 
 async def concatenate_videos(path_1: str, path_2: str, output_path: str) -> str:

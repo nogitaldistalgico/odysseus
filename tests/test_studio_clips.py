@@ -1,6 +1,7 @@
 """Joining clips and taking stills. The tests marked ``needs_ffmpeg`` render
 real files; the others check what ffmpeg is told and who may use what."""
 import asyncio
+import cmath
 import json
 import shutil
 import subprocess
@@ -78,7 +79,11 @@ def fake_ffmpeg(monkeypatch, studio):
 
     monkeypatch.setattr(ff, "is_ffmpeg_available", lambda: True)
     monkeypatch.setattr(ff, "get_video_info", info)
+    async def sound_length(path):
+        return 4.0
+
     monkeypatch.setattr(ff, "_run_ffmpeg", run)
+    monkeypatch.setattr(ff, "get_sound_length", sound_length)
     monkeypatch.setattr(ff, "extract_frame_at", frame)
     return state
 
@@ -232,6 +237,72 @@ def test_music_ends_with_the_film():
     assert "-c:a" not in clips.concat_command([{**CLIP, "has_audio": False}], "o.mp4")
 
 
+def _voice(begin, duration=2.0, **fields):
+    return {"path": "v.mp3", "duration": duration, "volume": 1.0, "fade_out": 0.0, "begin": begin, **fields}
+
+
+MUSIC = {"path": "m.mp3", "duration": 60.0, "volume": 0.5, "fade_out": 2.0, "duck": 0.3}
+
+
+def test_voices_wait_for_each_other():
+    def voice(name, clip_index, offset, duration):
+        return {"path": name, "clip_index": clip_index, "offset": offset, "duration": duration}
+    placed = clips.place_voices([4.0, 4.0, 4.0], [
+        voice("third", 2, 0, 1), voice("first", 0, 1, 5), voice("second", 1, 0.5, 3)])
+    assert [(v["path"], v["begin"]) for v in placed] == [("first", 1), ("second", 6), ("third", 9)]
+
+
+def test_the_last_picture_stays_until_the_last_word():
+    command = clips.concat_command([CLIP], "o.mp4", voices=[_voice(3.0)], music=MUSIC)
+    graph = _graph(command)
+    assert "tpad=stop_mode=clone:stop_duration=1.000[outv]" in graph
+    assert "adelay=3000:all=1" in graph and "amix=inputs=3" in graph and "atrim=duration=5.000[mix]" in graph
+    assert "afade=t=out:st=3.000:d=2.000" in graph  # with the film, not with the clips
+    assert "afade" not in _graph(clips.concat_command([CLIP], "o.mp4", voices=[_voice(1.0, fade_out=0.00001)]))
+    assert command.count("-protocol_whitelist") == command.count("-i") == 3
+    assert "tpad" not in _graph(clips.concat_command([CLIP], "o.mp4", voices=[_voice(1.0)]))
+
+
+def test_music_steps_back_once_for_neighbouring_sentences():
+    graph = _graph(clips.concat_command([CLIP] * 5, "o.mp4", voices=[_voice(1), _voice(3.5), _voice(10)], music=MUSIC))
+    assert graph.count("clip(min(") == 2 and "1-0.7*(" in graph
+    for quiet in ({**MUSIC, "duck": 1}, None):
+        assert "eval=frame" not in _graph(clips.concat_command([CLIP], "o.mp4", voices=[_voice(1)], music=quiet))
+
+
+VOICE_TRACK, MUSIC_TRACK = {"audio_id": "stv_a", "role": "voice", "clip_index": 0}, {"audio_id": "stv_b", "role": "music"}
+
+
+@pytest.mark.parametrize("fields", [
+    {"tracks": [{**VOICE_TRACK, "clip_index": 2}]}, {"tracks": [{**VOICE_TRACK, "clip_index": None}]},
+    {"tracks": [{**VOICE_TRACK, "duck": 0.5}]}, {"tracks": [{**MUSIC_TRACK, "clip_index": 0}]},
+    {"tracks": [{**MUSIC_TRACK, "offset": 1}]}, {"tracks": [MUSIC_TRACK, MUSIC_TRACK]},
+    {"tracks": [VOICE_TRACK], "audio_id": "stv_b"}, {"tracks": [VOICE_TRACK], "audio_volume": 1.0},
+    {"tracks": [VOICE_TRACK], "audio_fade_out": 1}, {"tracks": [], "audio_id": "stv_b"}, {"tracks": [{**VOICE_TRACK, "offset": 1799}]},
+])
+async def test_tracks_that_make_no_sense_are_refused(studio, fake_ffmpeg, fields):
+    with pytest.raises(HTTPException) as refused:
+        await _concat(**fields)
+    assert refused.value.status_code == 422 and fake_ffmpeg.commands == []
+
+
+async def test_a_track_must_be_ones_own(studio, fake_ffmpeg):
+    with pytest.raises(HTTPException) as refused:
+        await _concat(tracks=[{**VOICE_TRACK, "audio_id": "stv_bob"}])
+    assert refused.value.status_code == 404 and fake_ffmpeg.commands == []
+
+
+async def test_music_alone_still_goes_as_audio_id(studio, fake_ffmpeg):
+    (studio.media / "sta_song.mp3").write_bytes(b"x")
+    db = studio.session()
+    db.add(StudioMedia(id="sta_song", filename="sta_song.mp3", owner="alice", media_type="audio"))
+    db.commit()
+    db.close()
+    await _concat(audio_id="sta_song", audio_volume=0.4)
+    await _finish()
+    assert str(studio.media / "sta_song.mp3") in fake_ffmpeg.commands[0] and "[music]" in _graph(fake_ffmpeg.commands[0])
+
+
 def test_every_input_is_limited_to_real_files():
     command = clips.concat_command([CLIP, CLIP], "o.mp4", audio="m.mp3")
     assert command.count("-protocol_whitelist") == command.count("-format_whitelist") == command.count("-i") == 3
@@ -301,3 +372,74 @@ async def test_a_playlist_posing_as_music_is_refused(studio):
         str(studio.media / "out.mp4"), audio=str(trap))
     assert (await ff._run_ffmpeg(command))[0] != 0
     assert not await ff.get_video_info(str(trap))
+
+
+def _loudness(path, start, tone):
+    """How strong *tone* (Hz) is in a tenth of a second from *start* on."""
+    raw = subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-ss", str(start), "-t", "0.1", "-i", str(path), "-map", "0:a", "-ac", "1",
+         "-ar", "8000", "-f", "s16le", "pipe:1"], check=True, capture_output=True).stdout
+    samples = [int.from_bytes(raw[i:i + 2], "little", signed=True) / 32768 for i in range(0, len(raw) - 1, 2)]
+    wave = sum(s * cmath.exp(-2j * cmath.pi * tone * i / 8000) for i, s in enumerate(samples))
+    return 2 * abs(wave) / max(1, len(samples))
+
+
+@needs_ffmpeg
+async def test_real_voices_and_music_are_where_they_belong(studio):
+    # Two clips of 2 s, the first with its own sound; voices at 0.5 s (1 s long)
+    # and at 3.5 s (1.5 s long, so the film runs on to 5 s); music all through.
+    _make(studio.media / "stv_a.mp4", "-f", "lavfi", "-i", "color=red:s=320x180:r=24:d=2",
+          "-f", "lavfi", "-i", "sine=2000:d=2", "-shortest", "-pix_fmt", "yuv420p")
+    _make(studio.media / "stv_b.mp4", "-f", "lavfi", "-i", "color=blue:s=320x180:r=24:d=2", "-pix_fmt", "yuv420p")
+    db = studio.session()
+    for name, tone, seconds in (("sta_one", 1000, 1), ("sta_two", 1500, 1.5), ("sta_song", 300, 20)):
+        _make(studio.media / f"{name}.mp3", "-f", "lavfi", "-i", f"sine={tone}:r=44100:d={seconds}")
+        db.add(StudioMedia(id=name, filename=f"{name}.mp3", owner="alice", media_type="audio"))
+    db.commit()
+    db.close()
+    film = _body(await _concat(tracks=[
+        {"audio_id": "sta_two", "role": "voice", "clip_index": 1, "offset": 1.5},
+        {"audio_id": "sta_song", "role": "music", "duck": 0.25},
+        {"audio_id": "sta_one", "role": "voice", "clip_index": 0, "offset": 0.5},
+    ]))
+    await _finish()
+    done = await sr.check_video_job(_request(), film["id"])
+    assert done["job_status"] == "completed", done["error"]
+    assert done["duration"] == pytest.approx(5, abs=0.15)
+    path = studio.media / done["filename"]
+    assert (await ff.get_video_info(str(path)))["video_duration"] == pytest.approx(5, abs=0.15)
+    speaking, pause = 0.8, 2.5
+    assert _loudness(path, speaking, 1000) > 0.05 > 0.01 > _loudness(path, pause, 1000)
+    assert _loudness(path, 4.3, 1500) > 0.05 > 0.01 > _loudness(path, pause, 1500)
+    assert _loudness(path, speaking, 2000) > 0.05 > 0.01 > _loudness(path, pause, 2000)
+    assert _loudness(path, speaking, 300) / _loudness(path, pause, 300) == pytest.approx(0.25, abs=0.06)
+    still = (await clips.frames(_request(), clips.FramesRequest(source_id=film["id"], times=[4.7])))["frames"][0]
+    from PIL import Image
+    assert Image.open(studio.media / f"{still['media_id']}.png").convert("RGB").getpixel((160, 90))[2] > 200
+
+
+@needs_ffmpeg
+async def test_a_voice_over_silent_clips_is_enough(studio):
+    _make(studio.media / "stv_a.mp4", "-f", "lavfi", "-i", "color=red:s=320x180:r=24:d=2", "-pix_fmt", "yuv420p")
+    _make(studio.media / "sta_one.mp3", "-f", "lavfi", "-i", "sine=1000:d=1")
+    db = studio.session()
+    db.add(StudioMedia(id="sta_one", filename="sta_one.mp3", owner="alice", media_type="audio"))
+    db.commit()
+    db.close()
+    film = _body(await _concat(clip_ids=["stv_a"], tracks=[{"audio_id": "sta_one", "role": "voice", "clip_index": 0}]))
+    await _finish()
+    done = await sr.check_video_job(_request(), film["id"])
+    assert done["job_status"] == "completed" and done["duration"] == pytest.approx(2, abs=0.1)
+    assert _loudness(studio.media / done["filename"], 0.4, 1000) > 0.05
+
+
+@needs_ffmpeg
+async def test_the_length_of_a_sound_is_measured_not_guessed(tmp_path):
+    # Quiet, then noise, at a variable rate and without a header: the length
+    # guessed from the rate at the start is far off.
+    path = tmp_path / "upload.mp3"
+    _make(path, "-f", "lavfi", "-i", "anoisesrc=d=8:a=0.8", "-af", "volume='gt(t,4)':eval=frame", "-q:a", "2",
+          "-write_xing", "0")
+    assert abs((await ff.get_video_info(str(path)))["duration"] - 8) > 1
+    assert await ff.get_sound_length(str(path)) == pytest.approx(8, abs=0.1)
+    assert await ff.get_sound_length(str(tmp_path / "missing.mp3")) is None
