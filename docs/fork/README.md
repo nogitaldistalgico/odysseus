@@ -114,10 +114,23 @@ Tests: `tests/test_studio_video_edit.py`.
 Beides läuft mit ffmpeg auf dem Server und kostet nichts. Code: `routes/studio/studio_clips.py`.
 
 - `POST /api/studio/concat`: bis zu 30 eigene Videos in einer Reihenfolge, das erste gibt Bildgröße und Bildrate vor. `audio_id` legt eine eigene Tonspur darunter (`audio_volume`, `audio_fade_out`), `clip_volume` regelt den Ton der Clips. Läuft als Job, Abfrage über `/api/studio/jobs/{id}`.
+- `concat` mit `tracks` statt der `audio_*`-Felder mischt mehrere Tonspuren: beliebig viele Stimmen (`role: "voice"`, Beginn = `clip_index` plus `offset` Sekunden) und höchstens eine Musik (`role: "music"`). Stimmen überlappen nie, die nächste wartet. Reicht der Film nicht, bleibt das letzte Bild bis zum Satzende stehen. `duck` (Standard 0,3) senkt die Musik, solange jemand spricht. `GET /api/studio/audio` meldet mit `mix: true`, dass der Server das kann.
 - `POST /api/studio/frames`: Einzelbilder an bis zu 24 Zeitmarken (`times`) oder gleichmäßig verteilt (`count`). Die Bilder sind eigene Medien außerhalb der Bibliothek, derselbe Zeitpunkt wird nur einmal erzeugt.
 - ffmpeg öffnet nur echte Mediencontainer von der Platte, keine Playlists und keine Netzadressen.
 
-Tests: `tests/test_studio_clips.py`. Zwei davon brauchen ein installiertes ffmpeg.
+Tests: `tests/test_studio_clips.py`. Fünf davon brauchen ein installiertes ffmpeg.
+
+## Media Studio: Gesprochener Text
+
+`POST /api/studio/audio` mit `operation: "speech"`, `model`, `text` (bis 2000 Zeichen) und `voice` lässt einen Text über OpenRouter vorlesen. Immer ein Job, `client_request_id` ist Pflicht. Code: `routes/studio/studio_audio.py`.
+
+- Ergebnis ist ein Medium mit `media_type: "audio"` als MP3 mit `duration`. In `GET /api/studio/library` steht es nur mit `include_audio=1`.
+- `GET /api/studio/audio` nennt die Modelle mit Stimmen, Sprachen, Höchstlänge und Preis je 1000 Zeichen. Modelle, die nach Token oder Sekunden abrechnen, haben dort keinen Preis. Modelle, die nur Rohdaten (`pcm`) liefern, fehlen.
+- Die Sprache ergibt sich aus Text oder Stimme. `language` wird nicht gesendet und steht in `ignored_parameters`.
+- `cost_usd` ist aus Zeichen und Preis gerechnet (`cost_basis: "computed"`), weil der Anbieter nur den Ton zurückgibt. Preis vorab: `estimate-cost` mit `operation: "speech"`, Text in `prompt`.
+- `operation: "music"` ist vorgesehen, aber noch nicht gebaut (`not_configured`).
+
+Tests: `tests/test_studio_audio.py`. Vier davon brauchen ein installiertes ffmpeg.
 
 ## Media Studio: Referenzbilder
 
