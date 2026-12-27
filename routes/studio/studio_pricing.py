@@ -23,32 +23,24 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, Optional
 
-# Resolution labels as they appear in SKU key suffixes.
-_RES_ALIASES = {
-    "480": "480p", "480p": "480p",
-    "540": "540p", "540p": "540p",
-    "720": "720p", "720p": "720p",
-    "1024": "1024p", "1024p": "1024p",
-    "1080": "1080p", "1080p": "1080p", "fhd": "1080p",
-    "2k": "2k", "1440p": "2k",
-    "4k": "4k", "2160p": "4k",
-}
+# Other names for the resolution labels in SKU key suffixes.
+_RES_ALIASES = {"fhd": "1080p", "1440p": "2k", "2160p": "4k"}
 
 
 def _normalise_resolution(resolution: Optional[str]) -> Optional[str]:
-    if not resolution:
-        return None
-    key = str(resolution).strip().lower()
-    if key in _RES_ALIASES:
-        return _RES_ALIASES[key]
-    # "1920x1080" -> use the smaller edge, which is how the labels are named.
+    """The label a price key would carry, for any size and not only known ones:
+    a missing label would silently mean the general price."""
+    key = str(resolution or "").strip().lower()
     if "x" in key:
+        # "1920x1080" -> use the smaller edge, which is how the labels are named.
         try:
-            w, h = (int(p) for p in key.split("x", 1))
-            return _RES_ALIASES.get(str(min(w, h)))
-        except Exception:
+            key = str(min(int(p) for p in key.split("x", 1)))
+        except ValueError:
             return None
-    return None
+    if key.isdigit():
+        key += "p"
+    key = _RES_ALIASES.get(key, key)
+    return key if re.fullmatch(r"\d+[pk]", key) else None
 
 
 def _to_float(value: Any) -> Optional[float]:
