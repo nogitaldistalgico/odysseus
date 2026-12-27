@@ -82,7 +82,7 @@ Tests: `tests/test_studio_paid_requests.py`.
 
 `POST /api/studio/image-ops` nutzt `gemini-nano-banana-3` direkt über die Gemini-API für das, was OpenRouter nicht anbietet: Bereich unter einer Maske ändern (`inpaint`), hochskalieren (`upscale`, 2K bis 8K), freistellen (`cutout`), in 3 bis 6 Ebenen zerlegen (`layers`), in SVG umwandeln (`vectorize`). Immer ein Job, `client_request_id` ist Pflicht. Code: `routes/studio/studio_image_ops.py` (Ablauf), `routes/studio/studio_google.py` (Format, Grenzen, Kosten).
 
-- Schlüssel: ein Endpunkt mit `generativelanguage.googleapis.com` unter Settings -> Models.
+- Schlüssel: `ODYSSEUS_STUDIO_GOOGLE_API_KEY` in der `.env`, mit Bezahlung. Gemini-Endpunkte unter Settings -> Models zählen hier nicht: Mit einem bezahlten Schlüssel dort ließe sich auch chatten, und das deckt die Monatsgrenze nicht ab. Ohne Schlüssel meldet `GET /api/studio/image-ops` `available: false`.
 - Maske: PNG, weiß wird geändert, gleiches Seitenverhältnis wie die Vorlage. Außerhalb der Maske bleibt jedes Pixel erhalten (`keep_unmasked`).
 - Ebenen und SVG sind eigene Medien, stehen in `outputs` am Hauptbild und nicht in der Bibliothek. Das Hauptbild zeigt alle Ebenen übereinander bzw. die Vorschau des SVG. SVG-Dateien gibt es nur als Download mit gesperrten Skripten.
 - Vorlagen gehen in voller Größe raus. Was Google ablehnen oder umsonst berechnen würde, wird vorher mit 422 abgewiesen.
