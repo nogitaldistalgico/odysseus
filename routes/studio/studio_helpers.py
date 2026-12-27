@@ -2,13 +2,13 @@
 
 import json
 import logging
+import os
 from typing import Dict, Any, Optional
 from pydantic import BaseModel
 
 from core.database import StudioMedia, ModelEndpoint
 from src.auth_helpers import _auth_disabled, require_api_token_scope, require_user
 from src.settings import get_user_setting, load_settings
-from routes.studio.studio_google import GOOGLE_HOST
 from routes.studio.studio_requests import media_outcome
 from fastapi import Request, HTTPException
 
@@ -338,9 +338,13 @@ def get_openrouter_api_key(db) -> Optional[str]:
     return _endpoint_api_key(db, "openrouter.ai")
 
 
-def get_google_api_key(db) -> Optional[str]:
-    """The key of the Gemini endpoint in Settings -> Models."""
-    return _endpoint_api_key(db, GOOGLE_HOST)
+def get_google_api_key() -> Optional[str]:
+    """The Studio's own paid key, from the server's environment only.
+
+    Not the Gemini endpoint in Settings -> Models: that is often a free key,
+    which cannot make images, and a paid one there could be used for chats,
+    which the monthly limit does not cover."""
+    return os.environ.get("ODYSSEUS_STUDIO_GOOGLE_API_KEY", "").strip() or None
 
 
 def _endpoint_api_key(db, host: str) -> Optional[str]:

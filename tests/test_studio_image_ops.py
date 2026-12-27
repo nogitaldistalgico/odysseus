@@ -57,8 +57,9 @@ def studio(monkeypatch, tmp_path):
     (media / "foreign.png").write_bytes(_png())
     db = Session()
     db.add_all([
+        # Somebody's key for chats: never to be used here.
         ModelEndpoint(id="g", name="Gemini", base_url="https://generativelanguage.googleapis.com/v1beta/openai",
-                      api_key="g-key", is_enabled=True),
+                      api_key="chat-key", is_enabled=True),
         StudioMedia(id="st_photo", filename="photo.png", owner="alice"),
         StudioMedia(id="st_mask", filename="mask.png", owner="alice"),
         StudioMedia(id="st_foreign", filename="foreign.png", owner="bob"),
@@ -97,6 +98,7 @@ def studio(monkeypatch, tmp_path):
     monkeypatch.setattr(sr, "_openrouter_studio_models", catalogue)
     monkeypatch.setattr(httpx, "AsyncClient", Client)
     monkeypatch.delenv("ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD", raising=False)
+    monkeypatch.setenv("ODYSSEUS_STUDIO_GOOGLE_API_KEY", "g-key")
     return state
 
 
@@ -232,12 +234,11 @@ async def test_only_own_images_can_be_used(studio, fields):
     assert refused.status_code in (400, 404) and studio.posts == []
 
 
-async def test_a_missing_mask_or_key_costs_nothing(studio):
+async def test_a_missing_mask_or_key_costs_nothing(studio, monkeypatch):
     assert _body(await _op(mask_id=None))["error_code"] == "invalid_request"
-    db = studio.session()
-    db.query(ModelEndpoint).delete()
-    db.commit()
-    db.close()
+    assert ops.image_ops_status(_request())["available"] is True
+    # Docker Compose passes a variable nobody set as an empty one.
+    monkeypatch.setenv("ODYSSEUS_STUDIO_GOOGLE_API_KEY", " ")
     refused = _body(await _op(client_request_id="order-0002"))
     assert (refused["error_code"], refused["retryable"]) == ("not_configured", False)
     assert studio.posts == [] and ops.image_ops_status(_request())["available"] is False
@@ -303,6 +304,11 @@ async def test_parallel_orders_cannot_share_the_last_of_the_budget(studio, monke
 def test_the_limit_comes_from_the_server(monkeypatch, value, limit):
     monkeypatch.setenv("ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD", value)
     assert ops.monthly_limit() == limit
+
+
+def test_a_limit_of_zero_turns_the_operations_off(studio, monkeypatch):
+    monkeypatch.setenv("ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD", "0")
+    assert ops.image_ops_status(_request())["available"] is False
 
 
 async def test_the_cap_of_one_order(studio):

@@ -21,7 +21,7 @@ described as a switch that turns something off, the read rejects `0`, `false`,
 `no` and `off` and treats everything else as on. The `Default` column is the
 value the code falls back to when the variable is unset, quoted from the source.
 
-The source tree reads **165** `ODYSSEUS_*` variables: 113 an operator may want to set, and 52 that are internal - sentinels, fixture switches, capture hooks and development tooling. The internal ones are listed too, in their own section, so this page can be checked against the source mechanically.
+The source tree reads **166** `ODYSSEUS_*` variables: 114 an operator may want to set, and 52 that are internal - sentinels, fixture switches, capture hooks and development tooling. The internal ones are listed too, in their own section, so this page can be checked against the source mechanically.
 
 > This page is generated. Edit `scripts/generate_env_reference.py` and
 > re-run it; `tests/test_env_reference.py` enforces that the committed page
@@ -164,6 +164,7 @@ The source tree reads **165** `ODYSSEUS_*` variables: 113 an operator may want t
 | `ODYSSEUS_FITNESS_HISTORY_DAYS` | `'400'` | `routes/fitness_routes.py` | Days of fitness history the coach keeps before older entries are pruned. |
 | `ODYSSEUS_FITNESS_NOTE_TTL_DAYS` | `'21'` | `routes/fitness_routes.py` | Days a temporary fitness-coach note keeps shaping the score before it expires. |
 | `ODYSSEUS_INPROCESS_STUDIO_JOBS` | `'1'` | `app.py` | On by default. Set to 0 to disable the in-process Studio job finaliser, e.g. when another worker runs it. |
+| `ODYSSEUS_STUDIO_GOOGLE_API_KEY` | `''` | `routes/studio/studio_helpers.py` | Paid Gemini API key for the Studio's image operations (mask, upscale, cutout, layers, SVG). Used for nothing else; without it they are off. Gemini endpoints from Settings are not used for them. |
 | `ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD` | `''` | `routes/studio/studio_image_ops.py` | Most the Studio's image operations at Google may cost per calendar month (UTC), in US dollars, for all accounts together. Defaults to 10; 0 turns them off. |
 | `ODYSSEUS_STUDIO_MAGIC_PROMPT_MODEL` | `'~anthropic/claude-sonnet-latest'` | `routes/studio/studio_routes.py` | OpenRouter model the Studio uses to expand a short prompt into a detailed one. |
 | `ODYSSEUS_STUDIO_POLL_SECONDS` | `'20'` | `app.py` | Interval in seconds of the background sweep that finishes pending Studio video jobs whose client went away. |
@@ -323,7 +324,7 @@ reads three ways, because no single pattern covers the codebase:
   lines, so one read lives inside a string literal.
 
 The three passes are not redundancy. A line-based grep for a direct
-`os.environ.get("ODYSSEUS_...` call finds 125 of the 165 variables on this
+`os.environ.get("ODYSSEUS_...` call finds 126 of the 166 variables on this
 page. What it misses is reads through an env-reader helper, reads whose call
 spans more than one line, reads whose variable name is held in a module
 constant, and reads through a mapping passed in as an argument - which is the

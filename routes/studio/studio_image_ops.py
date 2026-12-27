@@ -91,7 +91,7 @@ def image_ops_status(request: Request) -> Dict[str, Any]:
     db = studio.SessionLocal()
     try:
         return {
-            "available": bool(get_google_api_key(db)),
+            "available": bool(get_google_api_key()) and monthly_limit() > 0,
             "operations": list(get_args(ImageOpRequest.model_fields["operation"].annotation)),
             "upscale_sizes": list(google.UPSCALE_SIDE),
             "max_references": google.MAX_REFERENCES,
@@ -134,11 +134,10 @@ def _build(user, req: ImageOpRequest, catalogue: google.Catalogue) -> google.Goo
 async def _image_op(user, req: ImageOpRequest) -> Dict[str, Any]:
     db = studio.SessionLocal()
     try:
-        api_key = get_google_api_key(db)
+        api_key = get_google_api_key()
         if not api_key:
             raise StudioError(
-                400, f"Google API key not configured. Add an endpoint for {google.GOOGLE_HOST} in Settings -> Models.",
-                "not_configured",
+                400, "Google API key not configured. Set ODYSSEUS_STUDIO_GOOGLE_API_KEY on the server.", "not_configured",
             )
         catalogue = await studio._google_catalogue()
         async with _build_slot:

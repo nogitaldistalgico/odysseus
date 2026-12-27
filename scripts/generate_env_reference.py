@@ -991,6 +991,12 @@ VARIABLE_NOTES: dict[str, tuple[str, str, str]] = {
         "On by default. Set to 0 to disable the in-process Studio job finaliser, "
         "e.g. when another worker runs it.",
     ),
+    "ODYSSEUS_STUDIO_GOOGLE_API_KEY": (
+        "Media Studio and fitness coach (fork)", USER,
+        "Paid Gemini API key for the Studio's image operations (mask, upscale, "
+        "cutout, layers, SVG). Used for nothing else; without it they are off. "
+        "Gemini endpoints from Settings are not used for them.",
+    ),
     "ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD": (
         "Media Studio and fitness coach (fork)", USER,
         "Most the Studio's image operations at Google may cost per calendar month "
