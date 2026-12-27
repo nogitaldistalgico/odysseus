@@ -76,6 +76,8 @@ Alle Felder sind freiwillig. Ohne sie antworten die Routen wie zuvor. Code: `rou
 - `source_media_id` und `source_media_ids` nennen auch bei Bildern die verwendeten Studio-Medien.
 - API-Tokens brauchen für alle Studio-Routen das Recht `chat`.
 
+`hidden: true` bei `generate/photo` hält Zwischenschritte aus der Bibliothek heraus. Sonst verhält sich das Bild wie jedes andere, `PATCH /api/studio/media/{id}` mit `hidden: false` nimmt es auf.
+
 Tests: `tests/test_studio_paid_requests.py`.
 
 ## Media Studio: Bildbearbeitung direkt bei Google
@@ -85,6 +87,7 @@ Tests: `tests/test_studio_paid_requests.py`.
 - Schlüssel: `ODYSSEUS_STUDIO_GOOGLE_API_KEY` in der `.env`, mit Bezahlung. Gemini-Endpunkte unter Settings -> Models zählen hier nicht: Mit einem bezahlten Schlüssel dort ließe sich auch chatten, und das deckt die Monatsgrenze nicht ab. Ohne Schlüssel meldet `GET /api/studio/image-ops` `available: false`.
 - Maske: PNG, weiß wird geändert, gleiches Seitenverhältnis wie die Vorlage. Außerhalb der Maske bleibt jedes Pixel erhalten (`keep_unmasked`).
 - Ebenen und SVG sind eigene Medien, stehen in `outputs` am Hauptbild und nicht in der Bibliothek. Das Hauptbild zeigt alle Ebenen übereinander bzw. die Vorschau des SVG. SVG-Dateien gibt es nur als Download mit gesperrten Skripten.
+- Jede Ebene in `outputs` hat eine kleine Vorschau mit Transparenz (`preview_url`, WebP, höchstens 1024 px), ihre Maße und in `bbox` den Rahmen des Sichtbaren (`[x, y, Breite, Höhe]` in Anteilen von 0 bis 1). Bei älteren Ergebnissen fehlen diese Felder.
 - Vorlagen gehen in voller Größe raus. Was Google ablehnen oder umsonst berechnen würde, wird vorher mit 422 abgewiesen.
 - Monatsgrenze für alle Konten zusammen: `ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD`, Standard 10, 0 schaltet ab. Laufende und möglicherweise berechnete Aufträge zählen mit. `GET /api/studio/image-ops` zeigt Verfügbarkeit, Grenze und Verbrauch.
 - Preis vorab: `estimate-cost` mit `operation`.
