@@ -80,6 +80,7 @@ UPSCALE_SIDE = {"2K": 2048, "4K": 4096, "8K": 8192}
 MAX_REFERENCES = 12  # 14 images in all, and the source and its mask are two
 _EDIT_MAX_PIXELS = 2048 * 2048
 _UPSCALE_MAX_PIXELS = 8192 * 8192
+PREVIEW_SIDE = 1024
 _MASK_MAX_PIXELS = 4096 * 4096
 _MIME = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 _BLOCKED = {
@@ -409,6 +410,25 @@ def stack_layers(outputs: List[Tuple[str, bytes]]) -> Result:
     if canvas is None:
         raise StudioError(502, "Google returned no layers.", "provider_error")
     return Result(_png(canvas), [("layer" if i else "background", data) for i, data in enumerate(images)])
+
+
+def preview_part(role: str, data: bytes) -> Tuple[bytes, Optional[List[float]]]:
+    """A small WebP of one layer, still transparent, and the frame around what
+    is visible in it: [x, y, width, height] as shares of the image, None if
+    there is nothing to see."""
+    image = _open(data, "layer", _UPSCALE_MAX_PIXELS)[0].convert("RGBA")
+    box = (0, 0, *image.size)
+    if role != "background":
+        # Faint specks far away from the object are not part of it.
+        box = image.getchannel("A").point(lambda a: 255 if a > 16 else 0).getbbox()
+    frame = None
+    if box:
+        (left, top, right, bottom), (width, height) = box, image.size
+        frame = [round(v, 4) for v in (left / width, top / height, (right - left) / width, (bottom - top) / height)]
+    image.thumbnail((PREVIEW_SIDE, PREVIEW_SIDE))
+    out = io.BytesIO()
+    image.save(out, "WEBP", quality=85)
+    return out.getvalue(), frame
 
 
 def split_vector(outputs: List[Tuple[str, bytes]]) -> Result:

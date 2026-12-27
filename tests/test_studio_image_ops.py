@@ -89,6 +89,7 @@ def studio(monkeypatch, tmp_path):
 
     monkeypatch.setattr(sr, "SessionLocal", Session)
     monkeypatch.setattr(sr, "STUDIO_MEDIA_DIR", str(media))
+    monkeypatch.setattr(sr, "STUDIO_THUMBNAIL_DIR", str(tmp_path / "thumbs"))
     monkeypatch.setattr(sr, "_local_photo_jobs", {})
     monkeypatch.setattr(rq, "_running", {})
 
@@ -159,6 +160,44 @@ async def test_layers_hang_on_the_main_image(studio):
     assert (await _finish("order-0002"))["media"]["source_media_id"] == ids[1]
 
 
+def _object(box, size=(2048, 1024)):
+    """A layer that shows one red block at *box* and a faint speck elsewhere."""
+    image = Image.new("RGBA", size, (0, 0, 0, 0))
+    if box:
+        image.paste((*RED, 255), box)
+    image.putpixel((0, 0), (255, 255, 255, 5))
+    out = io.BytesIO()
+    image.save(out, "PNG")
+    return out.getvalue()
+
+
+async def test_layers_come_with_small_previews_and_frames(studio):
+    studio.answer = _answer(_png((2048, 1024)), _object((512, 256, 1536, 768)), _object(None))
+    await _op(operation="layers", mask_id=None, prompt="")
+    back, block, empty = (await _finish())["media"]["outputs"]
+    assert (back["bbox"], block["bbox"], empty["bbox"]) == ([0, 0, 1, 1], [0.25, 0.25, 0.5, 0.5], None)
+    assert (block["width"], block["height"], block["name"]) == (2048, 1024, None)
+    name = block["preview_url"].rsplit("/", 1)[1]
+    preview = Image.open(sr.get_studio_thumbnail(_request(), name).path).convert("RGBA")
+    assert preview.size == (1024, 512) and preview.getpixel((900, 20))[3] == 0
+    red, green, blue, alpha = preview.getpixel((512, 256))
+    assert alpha == 255 and red > 180 and max(green, blue) < 20
+    with pytest.raises(HTTPException):
+        sr.get_studio_thumbnail(_request("bob"), name)
+
+
+async def test_a_failed_preview_costs_no_layer(studio, monkeypatch):
+    def broken(*args):
+        raise OSError("disk full")
+    monkeypatch.setattr(ops.google, "preview_part", broken)
+    studio.answer = _answer(_png(), _object((0, 0, 9, 9)))
+    await _op(operation="layers", mask_id=None, prompt="")
+    done = await _finish()
+    assert done["outcome"] == "ok"
+    assert [(o["preview_url"], o["bbox"], o["width"]) for o in done["media"]["outputs"]] == [
+        (None, None, 1024), (None, None, 2048)]
+
+
 async def test_an_svg_is_a_download_that_cannot_run_scripts(studio):
     svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
     studio.answer = _answer(("image/svg+xml", svg), _png(color=RED))
@@ -166,6 +205,7 @@ async def test_an_svg_is_a_download_that_cannot_run_scripts(studio):
     main = (await _finish())["media"]
     (vector,) = main["outputs"]
     assert main["filename"].endswith(".png") and vector["role"] == "vector"
+    assert [vector[k] for k in ("preview_url", "width", "height", "bbox", "name")] == [None] * 5
     response = sr.get_studio_media(_request(), vector["url"].rsplit("/", 1)[1])
     assert response.headers["content-disposition"].startswith("attachment")
     # An SVG is no picture an image model could work from.

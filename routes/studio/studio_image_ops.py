@@ -198,32 +198,55 @@ async def _generate(
     for role, content in extra:
         part_id = f"st_{uuid.uuid4().hex[:12]}"
         filename = part_id + (".svg" if role == "vector" else studio._image_extension(content, None, None))
-        parts.append((part_id, filename, role))
+        details: Dict[str, Any] = {}
+        parts.append((part_id, filename, role, details))
         try:
             with open(os.path.join(studio.STUDIO_MEDIA_DIR, filename), "wb") as f:
                 f.write(content)
         except OSError:
-            for _, name, _ in parts:
+            for _, name, _, _ in parts:
                 path = os.path.join(studio.STUDIO_MEDIA_DIR, name)
                 if os.path.exists(path):
                     os.remove(path)
             raise
+        if role != "vector":
+            async with _build_slot:
+                await asyncio.to_thread(_preview, part_id, role, content, details)
     return image, None, None, google.computed_cost(data, req.operation == "vectorize", catalogue)
+
+
+def _preview(part_id: str, role: str, content: bytes, details: Dict[str, Any]) -> None:
+    """Best effort: the layer itself is there, and it was paid for."""
+    try:
+        preview, details["bbox"] = google.preview_part(role, content)
+        name = f"{part_id}_preview.webp"
+        os.makedirs(studio.STUDIO_THUMBNAIL_DIR, exist_ok=True)
+        with open(os.path.join(studio.STUDIO_THUMBNAIL_DIR, name), "wb") as f:
+            f.write(preview)
+        details["preview"] = name
+    except Exception:
+        logger.exception("No preview for layer %s", part_id)
 
 
 def _add_parts(db, main: StudioMedia, parts: List[tuple]) -> None:
     if not parts:
         return
     outputs = []
-    for index, (part_id, filename, role) in enumerate(parts):
+    for index, (part_id, filename, role, details) in enumerate(parts):
         path = os.path.join(studio.STUDIO_MEDIA_DIR, filename)
         part = StudioMedia(
             id=part_id, filename=filename, media_type="vector" if role == "vector" else "photo",
             prompt=main.prompt, model=main.model, owner=main.owner, job_status="completed",
             generation_mode=main.generation_mode, parent_media_id=main.id, file_size=os.path.getsize(path),
+            thumbnail=details.get("preview"),
         )
         if role != "vector":
             studio._set_image_size(part, path)
         db.add(part)
-        outputs.append({"media_id": part_id, "role": role, "index": index, "url": f"/api/studio/media/{filename}"})
+        outputs.append({
+            "media_id": part_id, "role": role, "index": index, "url": f"/api/studio/media/{filename}",
+            "preview_url": f"/api/studio/thumbnail/{part.thumbnail}" if part.thumbnail else None,
+            "width": part.width, "height": part.height, "bbox": details.get("bbox"),
+            "name": None,  # Google sends none
+        })
     main.outputs = json.dumps(outputs)
