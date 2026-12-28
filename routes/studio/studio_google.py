@@ -504,6 +504,14 @@ def repair_background(background, layers: list, source):
     return result
 
 
+def lay_over(canvas, layer):
+    """*layer* on top of *canvas*, both RGBA, in the size of the canvas."""
+    from PIL import Image
+    if layer.size != canvas.size:
+        layer = layer.resize(canvas.size, Image.Resampling.LANCZOS)
+    return Image.alpha_composite(canvas, layer)
+
+
 def stack_layers(outputs: List[Tuple[str, bytes]], source=None) -> Result:
     """The background, repaired from *source*, every layer as it came, and all
     of them stacked as the main image."""
@@ -532,10 +540,7 @@ def stack_layers(outputs: List[Tuple[str, bytes]], source=None) -> Result:
         if repaired is not None:
             canvas, images[0] = repaired.convert("RGBA"), _png(repaired)
     for data in images[1:]:
-        layer = _layer(data)
-        if layer.size != canvas.size:
-            layer = layer.resize(canvas.size, Image.Resampling.LANCZOS)
-        canvas = Image.alpha_composite(canvas, layer)
+        canvas = lay_over(canvas, _layer(data))
     return Result(_png(canvas), [("layer" if i else "background", data) for i, data in enumerate(images)])
 
 

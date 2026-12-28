@@ -1643,7 +1643,9 @@ def fail_orphaned_photo_jobs(db, media_id: Optional[str] = None) -> int:
     for m in orphans:
         m.job_status = "failed"
         m.error = _ORPHANED_PHOTO_ERROR
-        m.error_code = "local_failed" if is_local_model_id(m.model) else "interrupted"
+        # Composed here without a provider, so it cannot have been billed.
+        free = is_local_model_id(m.model) or m.generation_mode == "compose"
+        m.error_code = "local_failed" if free else "interrupted"
     if orphans:
         db.commit()
     return len(orphans)
@@ -3054,3 +3056,4 @@ async def generate_magic_prompt(request: Request, req: MagicPromptRequest):
 import routes.studio.studio_audio  # noqa: E402,F401
 import routes.studio.studio_clips  # noqa: E402,F401
 import routes.studio.studio_image_ops  # noqa: E402,F401
+import routes.studio.studio_compose  # noqa: E402,F401
