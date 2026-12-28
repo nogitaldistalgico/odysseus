@@ -96,6 +96,16 @@ Tests: `tests/test_studio_paid_requests.py`.
 
 Tests: `tests/test_studio_google.py`, `tests/test_studio_image_ops.py`.
 
+## Media Studio: Ebenen zusammensetzen
+
+`POST /api/studio/compose` legt vorhandene Bilder übereinander, etwa nachdem eine einzelne Ebene geändert wurde. Läuft mit Pillow auf dem Server, ohne Modell, ohne Schlüssel und ohne Kosten. Code: `routes/studio/studio_compose.py`.
+
+- `layers`: 2 bis 12 eigene Studio-Bilder von hinten nach vorn, das erste ist der Hintergrund. Teile einer Zerlegung und Bilder mit `hidden` zählen mit. Freiwillig: `client_request_id` und `hidden`.
+- Ergebnis ist ein PNG in der Größe des Hintergrunds, als Job mit Abfrage über `/api/studio/jobs/{id}`. `source_media_ids` nennt die Ebenen in der bestellten Reihenfolge.
+- Sofort abgelehnt werden fremde oder fehlende Kennungen (404), alles außer fertigen Bildern und Ebenen, deren Seitenverhältnis mehr als 2 % vom Hintergrund abweicht (422). Eine Ebene ohne jede Transparenz würde alles darunter verdecken: Der Job endet mit `invalid_request`.
+
+Tests: `tests/test_studio_compose.py`.
+
 ## Media Studio: Angaben zu den Modellen
 
 Fähigkeiten, erlaubte Werte, Grenzen und Preise kommen aus dem Katalog von OpenRouter (`/videos/models`, `/images/models`, `/images/models/{id}/endpoints`, `/models`), auch die Preise für den direkten Google-Weg. Neue Felder des Katalogs stehen über `video_constraints` in `routes/studio/studio_preprocess.py` sofort zur Verfügung.
