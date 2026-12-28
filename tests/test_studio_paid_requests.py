@@ -571,4 +571,4 @@ def test_an_existing_database_gets_the_new_columns(monkeypatch, tmp_path):
         columns = {row[1] for row in db.execute("PRAGMA table_info(studio_media)")}
         assert db.execute("SELECT id, cost_usd FROM studio_media").fetchall() == [("st_old", None)]
     assert {"client_request_id", "error_code", "cost_usd", "cost_basis", "estimated_cost_usd", "source_media_ids",
-            "hidden"} <= columns
+            "hidden", "grounding"} <= columns

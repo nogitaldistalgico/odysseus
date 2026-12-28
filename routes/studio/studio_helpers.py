@@ -58,6 +58,14 @@ def _json_list(raw: Optional[str]) -> Optional[list]:
     return value if isinstance(value, list) else None
 
 
+def _json_dict(raw: Optional[str]) -> Optional[dict]:
+    try:
+        value = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def _media_to_dict(media: StudioMedia) -> Dict[str, Any]:
     return {
         "id": media.id,
@@ -91,6 +99,8 @@ def _media_to_dict(media: StudioMedia) -> Dict[str, Any]:
         "estimated_cost_usd": media.estimated_cost_usd,
         "source_media_ids": _json_list(media.source_media_ids),
         "outputs": _json_list(media.outputs),
+        # Google wants its suggestions and the sources shown with the picture.
+        "search": _json_dict(media.grounding),
         "created_at": media.created_at.isoformat() if media.created_at else None,
         "updated_at": media.updated_at.isoformat() if media.updated_at else None,
     }

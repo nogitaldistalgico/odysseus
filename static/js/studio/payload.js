@@ -485,3 +485,21 @@ export function upsertMedia(list, media) {
   next[idx] = { ...next[idx], ...media };
   return next;
 }
+
+/**
+ * What Google looked up for a picture: its sources as links and its own search
+ * suggestions. Google's terms want both shown with the picture, the
+ * suggestions unchanged. They are foreign HTML, so they go into a frame that
+ * runs no scripts and has no access to this page; links open in a new tab.
+ */
+export function searchSection(search) {
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const sources = (search?.sources || []).filter((s) => /^https?:\/\//i.test(s?.url || ''));
+  const html = search?.suggestions_html;
+  if (!sources.length && !html) return '';
+  const links = sources.map((s) => `<li><a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">${esc(s.title || s.url)}</a></li>`).join('');
+  const frame = html
+    ? `<iframe title="Google Search suggestions" sandbox="allow-popups allow-popups-to-escape-sandbox" style="width:100%;height:64px;border:0" srcdoc="${esc(`<base target="_blank">${html}`)}"></iframe>`
+    : '';
+  return `<div class="st-field st-search-sources"><span class="st-field-label">Sources from Google Search</span>${links ? `<ul class="st-hint" style="margin:0;padding-left:16px;overflow-wrap:anywhere">${links}</ul>` : ''}${frame}</div>`;
+}

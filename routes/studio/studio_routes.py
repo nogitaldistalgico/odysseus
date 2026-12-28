@@ -625,8 +625,8 @@ class CostEstimateRequest(BaseModel):
     quality: Optional[str] = None
     output_count: int = Field(default=1, ge=1, le=10)
     # One of image-ops; resolution is then the size of the result.
-    operation: Optional[Literal["inpaint", "upscale", "cutout", "layers", "vectorize", "edit_video", "extend_video",
-                                "speech", "music"]] = None
+    operation: Optional[Literal["inpaint", "upscale", "cutout", "layers", "vectorize", "generate", "edit_video",
+                                "extend_video", "speech", "music"]] = None
     source_video_id: Optional[str] = None  # edit_video, extend_video: its length counts
     layer_count: Optional[int] = Field(default=None, ge=3, le=6)  # left open, 6 count
     prompt: str = ""  # speech: the text
@@ -724,11 +724,15 @@ async def _estimate(req: CostEstimateRequest) -> Dict[str, Any]:
         from routes.studio import studio_google as google
         # Left open, a cutout or its layers take the size of the source, which
         # is not known here: the largest counts.
-        size = str(req.resolution or {"inpaint": "2K", "upscale": "2K", "vectorize": "2K"}.get(req.operation, "4K")).upper()
+        size = str(req.resolution or {
+            "inpaint": "2K", "upscale": "2K", "vectorize": "2K", "generate": "1K",
+        }.get(req.operation, "4K")).upper()
         if size not in google.IMAGE_TOKENS:
             raise HTTPException(422, f"Unknown resolution '{req.resolution}'.")
         # The source always goes along, for an edit also its mask.
-        inputs = 2 + max(0, req.reference_image_count) if req.operation == "inpaint" else 1
+        inputs = {"inpaint": 2, "generate": 0}.get(req.operation, 1)
+        if req.operation in ("inpaint", "generate"):
+            inputs += max(0, req.reference_image_count)
         return {
             **google.estimate(
                 req.operation, size, inputs, req.prompt, req.layer_count, await _google_catalogue()),

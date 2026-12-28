@@ -11,7 +11,7 @@
  */
 
 import {
-  formatBytes, formatDuration, relTime, generationModeLabel, checkVideoUpload, parseServerDate,
+  formatBytes, formatDuration, relTime, generationModeLabel, checkVideoUpload, parseServerDate, searchSection,
 } from './payload.js';
 
 const ICONS = {
@@ -310,6 +310,7 @@ export function createLibrary(root, ctx) {
           <textarea class="st-input st-textarea st-detail-prompt" rows="5" ${m.generation_mode === 'upload' ? 'placeholder="Add a description…"' : ''}>${esc(m.prompt || '')}</textarea>
         </label>
         <dl class="st-meta">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
+        ${searchSection(m.search)}
         ${m.error && !failed ? `<div class="st-warning">${ICONS.warn}<span>${esc(m.error)}</span></div>` : ''}
         <div class="st-detail-buttons">
           ${!isVideo && done ? `<button type="button" class="st-btn st-btn-ghost st-btn-sm" data-act="ref">${ICONS.plus}<span>Use as reference</span></button>` : ''}

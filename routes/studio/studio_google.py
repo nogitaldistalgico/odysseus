@@ -15,6 +15,7 @@ import io
 import logging
 import math
 import re
+import unicodedata
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import routes.studio.studio_pricing as pricing
@@ -82,6 +83,19 @@ def read_catalogue(entry: Optional[Dict[str, Any]]) -> Catalogue:
 
 UPSCALE_SIDE = {"2K": 2048, "4K": 4096, "8K": 8192}
 MAX_REFERENCES = 12  # 14 images in all, and the source and its mask are two
+MAX_GENERATE_REFERENCES = 14
+# Google charges each search the model decides on and offers no way to limit
+# them; the first 5,000 a month are free. The estimate assumes five and a
+# model that thinks longer than without them; how long is a guess.
+SEARCH_USD = 0.014
+_SEARCH_ALLOWANCE = 5
+_SEARCH_THINKING = 4 * pricing.THINKING_ALLOWANCE
+_SEARCH_TYPES = {"web": "webSearch", "image": "imageSearch"}
+_MAX_SOURCES = 50
+_MAX_QUERIES = 20
+_MAX_TITLE = 200
+_MAX_URL = 2000
+_MAX_SUGGESTIONS = 200_000  # characters of HTML; Google's are a few thousand
 _EDIT_MAX_PIXELS = 2048 * 2048
 _UPSCALE_MAX_PIXELS = 8192 * 8192
 PREVIEW_SIDE = 1024
@@ -115,14 +129,18 @@ def estimate(
     catalogue = Catalogue(*map(max, catalogue[:4], DEFAULTS[:4]), catalogue.aspect_ratios)
     # The model does not always keep to the number of layers: one spare.
     images = {"layers": (layer_count or MAX_LAYERS) + 1, "vectorize": _SVG_IMAGES}.get(operation, 1)
-    text = {"upscale": 0, "layers": _LAYER_THINKING, "vectorize": catalogue.max_text_tokens}.get(
-        operation, pricing.THINKING_ALLOWANCE)
+    text = {
+        "upscale": 0, "layers": _LAYER_THINKING, "vectorize": catalogue.max_text_tokens, "generate": _SEARCH_THINKING,
+    }.get(operation, pricing.THINKING_ALLOWANCE)
     usd = images * IMAGE_TOKENS[image_size] * catalogue.image_usd + input_images * INPUT_IMAGE_TOKENS * catalogue.input_usd
     basis = f"{images} {image_size} image{'s' if images > 1 else ''} + {input_images} input images"
     if operation != "upscale":
         # One token per character is more than any language needs.
         usd += text * catalogue.text_usd + len(prompt) * catalogue.input_usd
         basis += f" + up to {text} text tokens"
+    if operation == "generate":
+        usd += _SEARCH_ALLOWANCE * SEARCH_USD
+        basis += f" + {_SEARCH_ALLOWANCE} searches"
     return {"usd": round(usd, 4), "basis": basis, "sku": "token"}
 
 
@@ -226,6 +244,75 @@ def build_inpaint(
         },
         estimate("inpaint", size, 2 + len(references), prompt, catalogue=catalogue), image, area,
     )
+
+
+def build_generate(
+    prompt: str, references: List[bytes], search: List[str], aspect_ratio: Optional[str] = None,
+    image_size: Optional[str] = None, catalogue: Catalogue = DEFAULTS,
+) -> GoogleOrder:
+    """A new picture for which the model may look things up."""
+    if not prompt.strip():
+        raise _refuse("A prompt is required.")
+    if len(references) > MAX_GENERATE_REFERENCES:
+        raise _refuse(f"At most {MAX_GENERATE_REFERENCES} reference images are possible.")
+    if aspect_ratio and aspect_ratio not in catalogue.aspect_ratios:
+        raise _refuse(f"The aspect ratio {aspect_ratio} is not possible. Possible: {', '.join(catalogue.aspect_ratios)}.")
+    size = image_size or "1K"
+    parts = [_as_sent(data, "reference image", _UPSCALE_MAX_PIXELS)[1] for data in references]
+    parts.append({"text": prompt})
+    config = {"imageSize": size, **({"aspectRatio": aspect_ratio} if aspect_ratio else {})}
+    return GoogleOrder(
+        {
+            "contents": [{"role": "user", "parts": parts}],
+            "tools": [{"google_search": {"searchTypes": {_SEARCH_TYPES[kind]: {} for kind in search}}}],
+            "generationConfig": {"responseModalities": ["TEXT", "IMAGE"], "imageConfig": config},
+        },
+        estimate("generate", size, len(references), prompt, catalogue=catalogue),
+    )
+
+
+def _plain(value: Any) -> str:
+    """Foreign text for one line: no control or invisible characters."""
+    if not isinstance(value, str):
+        return ""
+    kept = "".join(" " if c.isspace() else c for c in value if c.isspace() or unicodedata.category(c)[0] != "C")
+    return " ".join(kept.split())[:_MAX_TITLE]
+
+
+def _web_page(value: Any) -> Optional[str]:
+    """The address if a client may turn it into a link."""
+    if not isinstance(value, str) or len(value) > _MAX_URL or not re.match(r"https?://[^/]", value, re.I):
+        return None
+    return None if any(c.isspace() or unicodedata.category(c)[0] == "C" for c in value) else value
+
+
+def parse_search(data: Any) -> Dict[str, Any]:
+    """What Google looked up. Its terms want the suggestions shown unchanged
+    and the sources as links to their pages, so both are kept as they came."""
+    def _dict(value: Any) -> Dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    def _list(value: Any) -> list:
+        return value if isinstance(value, list) else []
+
+    candidates = _list(_dict(data).get("candidates"))
+    found = _dict(_dict(candidates[0] if candidates else None).get("groundingMetadata"))
+    queries = [_plain(q) for key in ("webSearchQueries", "imageSearchQueries") for q in _list(found.get(key))]
+    sources = []
+    for chunk in _list(found.get("groundingChunks")):
+        for kind, link in (("web", "uri"), ("image", "sourceUri")):
+            source = _dict(_dict(chunk).get(kind))
+            url = _web_page(source.get(link))
+            entry = {"kind": kind, "title": _plain(source.get("title")) or _plain(source.get("domain")) or None, "url": url}
+            if url and entry not in sources:
+                sources.append(entry)
+    html = _dict(found.get("searchEntryPoint")).get("renderedContent")
+    # Cut short it would be broken, and changing it is not allowed.
+    usable = isinstance(html, str) and 0 < len(html) <= _MAX_SUGGESTIONS
+    return {
+        "queries": list(dict.fromkeys(filter(None, queries)))[:_MAX_QUERIES], "sources": sources[:_MAX_SOURCES],
+        "suggestions_html": html if usable else None,
+    }
 
 
 def build_upscale(source: bytes, image_size: str, catalogue: Catalogue = DEFAULTS) -> GoogleOrder:

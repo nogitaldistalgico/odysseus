@@ -1,4 +1,5 @@
-"""POST /api/studio/image-ops: masked edits, upscaling, cutouts, layers and SVG.
+"""POST /api/studio/image-ops: masked edits, upscaling, cutouts, layers, SVG
+and new pictures with a Google search.
 
 Always a job and always with a client_request_id, because every call is paid.
 The format lives in studio_google, the once-per-id rule in studio_requests.
@@ -17,7 +18,7 @@ from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional, get_
 
 import httpx
 from fastapi import HTTPException, Request
-from pydantic import Field
+from pydantic import Field, model_validator
 from sqlalchemy import func
 
 import routes.studio.studio_google as google
@@ -37,12 +38,16 @@ _TIMEOUT = httpx.Timeout(connect=30.0, read=600.0, write=120.0, pool=30.0)
 
 class ImageOpRequest(PaidRequest):
     client_request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,100}$")
-    operation: Literal["inpaint", "upscale", "cutout", "layers", "vectorize"]
-    source_id: str
+    operation: Literal["inpaint", "upscale", "cutout", "layers", "vectorize", "generate"]
+    source_id: Optional[str] = None  # required except for generate
     # inpaint: PNG, white is changed and black stays; any size in the source's shape.
     mask_id: Optional[str] = None
     prompt: str = Field(default="", max_length=20_000)
-    reference_ids: List[str] = Field(default_factory=list, max_length=google.MAX_REFERENCES)
+    reference_ids: List[str] = Field(default_factory=list, max_length=google.MAX_GENERATE_REFERENCES)
+    # generate, required there so that nothing is searched by accident: facts
+    # ("web"), pictures ("image", never of people) or both.
+    search: Optional[List[Literal["web", "image"]]] = Field(default=None, min_length=1, max_length=2)
+    aspect_ratio: Optional[str] = None
     # upscale: the target, 2K by default. Otherwise the size of the source,
     # except for inpaint, whose result always has the source's dimensions.
     image_size: Optional[Literal["1K", "2K", "4K", "8K"]] = None
@@ -52,8 +57,20 @@ class ImageOpRequest(PaidRequest):
     layer_count: Optional[int] = Field(default=None, ge=3, le=google.MAX_LAYERS)
     layer_names: Optional[List[Annotated[str, Field(min_length=1, max_length=60)]]] = Field(
         default=None, min_length=2, max_length=google.MAX_LAYERS - 1)
+    hidden: bool = False  # as for generate/photo: kept, but not in the library
     # A repeat gets the pending item instead of waiting for the result.
     wait: ClassVar[bool] = False
+
+    @model_validator(mode="after")
+    def _source_fits(self):
+        if self.operation == "generate":
+            if self.source_id or self.mask_id:
+                raise ValueError("generate starts from a prompt; pass pictures as reference_ids")
+            if not self.search:
+                raise ValueError('generate needs search: "web", "image" or both')
+        elif not self.source_id:
+            raise ValueError("source_id is required")
+        return self
 
 
 def monthly_limit() -> float:
@@ -118,6 +135,9 @@ def _build(user, req: ImageOpRequest, catalogue: google.Catalogue) -> google.Goo
         with open(studio._resolve_media_path(file_id, user), "rb") as f:
             return f.read()
 
+    if req.operation == "generate":
+        return google.build_generate(
+            req.prompt, [_read(i) for i in req.reference_ids], req.search, req.aspect_ratio, req.image_size, catalogue)
     source = _read(req.source_id)
     if req.operation == "upscale":
         if req.image_size == "1K":
@@ -164,15 +184,17 @@ async def _image_op(user, req: ImageOpRequest) -> Dict[str, Any]:
         media = StudioMedia(
             id=media_id, filename=f"{media_id}.png", media_type="photo", prompt=req.prompt,
             model=google.GOOGLE_MODEL_ID, owner=user, job_status="pending", generation_mode=req.operation,
+            hidden=req.hidden,
         )
         studio._set_sources(media, studio._owned_media_ids(db, [req.source_id, *req.reference_ids], user))
         stamp(media)
         db.add(media)
         db.commit()
         parts: List[tuple] = []
+        found: Dict[str, Any] = {}
         task = asyncio.create_task(studio._run_photo_job(
-            media_id, lambda: _generate(api_key, req, order, parts, catalogue), "provider_error", "computed",
-            lambda db, main: _add_parts(db, main, parts),
+            media_id, lambda: _generate(api_key, req, order, parts, catalogue, found), "provider_error", "computed",
+            lambda db, main: _add_results(db, main, parts, found),
         ))
         studio._local_photo_jobs[media_id] = (task, None)
         return _media_to_dict(media)
@@ -182,6 +204,7 @@ async def _image_op(user, req: ImageOpRequest) -> Dict[str, Any]:
 
 async def _generate(
     api_key: str, req: ImageOpRequest, order: google.GoogleOrder, parts: List[tuple], catalogue: google.Catalogue,
+    found: Dict[str, Any],
 ) -> tuple:
     async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
         resp = await submit(
@@ -190,6 +213,8 @@ async def _generate(
         )
     data = resp.json()
     outputs = google.parse_outputs(data)
+    if req.operation == "generate":
+        found.update(google.parse_search(data))
     read = {
         "layers": partial(google.stack_layers, source=order.source), "vectorize": google.split_vector,
     }.get(req.operation, google.single)
@@ -235,6 +260,12 @@ def _preview(part_id: str, role: str, content: bytes, details: Dict[str, Any]) -
         details["preview"] = name
     except Exception:
         logger.exception("No preview for layer %s", part_id)
+
+
+def _add_results(db, main: StudioMedia, parts: List[tuple], found: Dict[str, Any]) -> None:
+    if found:
+        main.grounding = json.dumps(found)
+    _add_parts(db, main, parts)
 
 
 def _add_parts(db, main: StudioMedia, parts: List[tuple]) -> None:

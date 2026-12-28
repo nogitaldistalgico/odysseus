@@ -141,3 +141,20 @@ def test_an_edit_is_priced_by_its_source():
         "model": "m/x", "operation": "edit_video", "source_video_id": "stv_1",
         "aspect_ratio": None, "reference_image_count": 2,
     }, None]
+
+
+def test_search_sources_are_links_and_foreign_html_stays_in_its_frame():
+    out = _run("""
+const html = searchSection({
+  sources: [{ title: '<b>x</b>', url: 'https://example.com/?a=1&b="2"' }, { title: 'bad', url: 'javascript:alert(1)' }],
+  suggestions_html: '<a href="https://www.google.com/search?q=x">x</a><script>alert(1)</script>"',
+});
+print(JSON.stringify({ html, none: [null, undefined, { sources: [], suggestions_html: null }].map(searchSection) }));
+""")
+    html = out["html"]
+    assert out["none"] == ["", "", ""]
+    assert "<b>" not in html and "javascript:" not in html and "<script" not in html
+    assert html.count("<li>") == 1 and 'rel="noopener noreferrer"' in html
+    frame = re.search(r"<iframe[^>]*>", html).group(0)
+    assert 'sandbox="allow-popups allow-popups-to-escape-sandbox"' in frame and "allow-scripts" not in frame
+    assert "allow-same-origin" not in frame
