@@ -82,7 +82,7 @@ Tests: `tests/test_studio_paid_requests.py`.
 
 ## Media Studio: Bildbearbeitung direkt bei Google
 
-`POST /api/studio/image-ops` nutzt `gemini-nano-banana-3` direkt über die Gemini-API für das, was OpenRouter nicht anbietet: Bereich unter einer Maske ändern (`inpaint`), hochskalieren (`upscale`, 2K bis 8K), freistellen (`cutout`), in 3 bis 6 Ebenen zerlegen (`layers`), in SVG umwandeln (`vectorize`). Immer ein Job, `client_request_id` ist Pflicht. Code: `routes/studio/studio_image_ops.py` (Ablauf), `routes/studio/studio_google.py` (Format, Grenzen, Kosten).
+`POST /api/studio/image-ops` nutzt `gemini-nano-banana-3` direkt über die Gemini-API für das, was OpenRouter nicht anbietet: Bereich unter einer Maske ändern (`inpaint`), hochskalieren (`upscale`, 2K bis 8K), freistellen (`cutout`), in 3 bis 6 Ebenen zerlegen (`layers`), in SVG umwandeln (`vectorize`), mit Google-Suche erzeugen (`generate`). Immer ein Job, `client_request_id` ist Pflicht. Code: `routes/studio/studio_image_ops.py` (Ablauf), `routes/studio/studio_google.py` (Format, Grenzen, Kosten).
 
 - Schlüssel: `ODYSSEUS_STUDIO_GOOGLE_API_KEY` in der `.env`, mit Bezahlung. Gemini-Endpunkte unter Settings -> Models zählen hier nicht: Mit einem bezahlten Schlüssel dort ließe sich auch chatten, und das deckt die Monatsgrenze nicht ab. Ohne Schlüssel meldet `GET /api/studio/image-ops` `available: false`.
 - Maske: PNG, weiß wird geändert, gleiches Seitenverhältnis wie die Vorlage. Außerhalb der Maske bleibt jedes Pixel erhalten (`keep_unmasked`).
@@ -90,11 +90,14 @@ Tests: `tests/test_studio_paid_requests.py`.
 - Jede Ebene in `outputs` hat eine kleine Vorschau mit Transparenz (`preview_url`, WebP, höchstens 1024 px), ihre Maße und in `bbox` den Rahmen des Sichtbaren (`[x, y, Breite, Höhe]` in Anteilen von 0 bis 1). Bei älteren Ergebnissen fehlen diese Felder.
 - `layers` ohne `layer_count` lässt das Modell entscheiden (3 bis 6 mit Hintergrund, geschätzt wird mit 6). `layer_names` nennt 2 bis 5 Teile von hinten nach vorn, ohne den Hintergrund. Kommen genau so viele zurück, stehen die Namen als `name` in `outputs`.
 - Google malt den Hintergrund neu und lässt dabei manchmal etwas weg. Wo keine Ebene liegt, setzt der Server deshalb die Originalpixel ein, darunter wird Googles Bild farblich angeglichen (`repair_background`). Liegen Ebenen und Vorlage nicht aufeinander, bleibt alles, wie es kam.
+- `generate` erzeugt ein neues Bild und lässt das Modell vorher bei Google nachschlagen. `search` ist Pflicht: `"web"` für Fakten, `"image"` für Bilder als Sehvorlage, oder beides. Freiwillig: `reference_ids` (bis 14), `aspect_ratio`, `image_size` (Standard 1K), `hidden`. Bilder echter Menschen findet Googles Bildersuche nicht.
+- Das fertige Bild trägt dann `search` mit `queries`, `sources` (`kind`, `title`, `url` der Webseite) und `suggestions_html`, sonst `null`. Googles Bedingungen verlangen, die Suchvorschläge unverändert und die Quellen als direkte Links beim Bild zu zeigen. `suggestions_html` ist fremdes HTML und gehört in einen abgeschotteten Rahmen ohne Skripte (`searchSection` in `static/js/studio/payload.js`). Bei Suchen speichert Google Prompt, Vorlagen und Ergebnis 30 Tage.
+- Google berechnet jede einzelne Suche (5.000 im Monat frei, danach 14 $ je 1.000) und bietet keine Begrenzung. Die Schätzung enthält 5 Suchen, `cost_usd` nur die Token.
 - Vorlagen gehen in voller Größe raus. Was Google ablehnen oder umsonst berechnen würde, wird vorher mit 422 abgewiesen.
 - Monatsgrenze für alle Konten zusammen: `ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD`, Standard 10, 0 schaltet ab. Laufende und möglicherweise berechnete Aufträge zählen mit. `GET /api/studio/image-ops` zeigt Verfügbarkeit, Grenze und Verbrauch.
 - Preis vorab: `estimate-cost` mit `operation`.
 
-Tests: `tests/test_studio_google.py`, `tests/test_studio_image_ops.py`.
+Tests: `tests/test_studio_google.py`, `tests/test_studio_image_ops.py`, `tests/test_studio_search.py`.
 
 ## Media Studio: Ebenen zusammensetzen
 
