@@ -68,7 +68,7 @@ Alle Felder sind freiwillig. Ohne sie antworten die Routen wie zuvor. Code: `rou
 
 - **`client_request_id`** (8 bis 100 Zeichen `[A-Za-z0-9_-]`) bei `generate/photo`, `generate/video`, `extend-video` und `edit-video`: Der Auftrag wird gespeichert, bevor die Anfrage an den Anbieter geht, und läuft weiter, wenn der Client die Verbindung verliert. Jede Wiederholung liefert denselben Auftrag (Header `X-Studio-Replayed: 1`) und kostet nichts. Anderer Inhalt unter derselben Kennung ergibt 409. Kennungen gelten je Besitzer und bleiben erhalten, auch wenn das Medium gelöscht ist.
 - **`GET /api/studio/requests/{client_request_id}`**: Stand eines Auftrags. 404 heißt, er kam nie an. Dann mit derselben Kennung erneut senden.
-- **`outcome`** (`ok`, `rejected`, `blocked`, `unknown`, `null` solange er läuft), **`error_code`** und **`retryable`** an Aufträgen und Medien. Bei `unknown` wurde die Anfrage abgeschickt und möglicherweise berechnet. Der Server wiederholt nie selbst.
+- **`outcome`** (`ok`, `rejected`, `blocked`, `unknown`, `null` solange er läuft), **`error_code`** und **`retryable`** an Aufträgen und Medien. Bei `unknown` wurde die Anfrage abgeschickt und möglicherweise berechnet. Der Server wiederholt eine abgeschickte Anfrage nie selbst. Nur wenn gar keine Verbindung zustande kam, versucht er es nach 1 und nach 3 Sekunden noch einmal und schreibt die Ursache je Adresse ins Log.
 - **`wait: false`** bei `generate/photo`: sofortige Antwort mit `job_status` „pending“, Abfrage über `/api/studio/jobs/{id}`.
 - **`max_cost_usd`**: Geprüft wird die fertige Anfrage kurz vor dem Absenden. Was sie offen lässt (Länge, Auflösung, Ton), zählt mit dem höchsten veröffentlichten Preis. Liegt der Betrag darüber oder ist er unbekannt, kommt 422, und die Kennung bleibt frei. `estimated_cost_usd` am Medium nennt diesen Höchstbetrag.
 - **`estimate-cost`** schätzt auch Bilder, mit den Preisen aus `/api/v1/images/models/{id}/endpoints`. Lässt der veröffentlichte Preis etwas offen, ist `usd` `null`, `basis` nennt den Grund und `usd_range` die Spanne. `cost_usd` am Medium steht nur dort, wenn der Anbieter die Kosten gemeldet hat.
@@ -137,6 +137,7 @@ Fest im Code steht nur, was der Katalog nicht hergibt: die Regeln in `_PROSE` (`
 
 `POST /api/studio/edit-video` arbeitet mit jedem Modell, das bei OpenRouter `edit` in `supported_tasks` führt, dazu mit den älteren Modellen ohne diese Angabe. Code: `routes/studio/studio_video_edit.py`.
 
+- Ist OpenRouter nicht erreichbar, liefert `/api/studio/models` die letzte gute Liste, auch nach einem Neustart (`studio_models.json` im Datenordner). Gab es noch keine, kommt eine Ersatzliste mit je einem Modell und `"fallback": true`. Clients sollten sie nicht aufheben, sondern nach gut einer Minute neu fragen.
 - Freiwillig: `duration`, `resolution`, `aspect_ratio`, `generate_audio`. Ohne Angabe behält das Ergebnis, was die Vorlage hat. Was ein Modell nicht annimmt, steht in `ignored_parameters`.
 - Regeln der Anbieter sind eingebaut: Gemini Omni bekommt immer eine Dauer, xAI nie eine Einstellung, Muse eine auf 24 Bilder pro Sekunde und feste Maße umgerechnete Kopie. Zu lange Vorlagen werden vor dem Bezahlen abgewiesen.
 - Preis vorab: `estimate-cost` mit `operation: "edit_video"`, `source_video_id` und den Einstellungen.
