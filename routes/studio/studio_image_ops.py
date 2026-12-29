@@ -40,7 +40,8 @@ class ImageOpRequest(PaidRequest):
     client_request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,100}$")
     operation: Literal["inpaint", "upscale", "cutout", "layers", "vectorize", "generate"]
     source_id: Optional[str] = None  # required except for generate
-    # inpaint: PNG, white is changed and black stays; any size in the source's shape.
+    # inpaint: PNG, white is changed and black stays; any size in the source's
+    # shape. cutout: every separate white area marks one object.
     mask_id: Optional[str] = None
     prompt: str = Field(default="", max_length=20_000)
     reference_ids: List[str] = Field(default_factory=list, max_length=google.MAX_GENERATE_REFERENCES)
@@ -57,6 +58,9 @@ class ImageOpRequest(PaidRequest):
     layer_count: Optional[int] = Field(default=None, ge=3, le=google.MAX_LAYERS)
     layer_names: Optional[List[Annotated[str, Field(min_length=1, max_length=60)]]] = Field(
         default=None, min_length=2, max_length=google.MAX_LAYERS - 1)
+    # cutout: several objects by name instead of the one in the prompt.
+    object_names: Optional[List[Annotated[str, Field(min_length=1, max_length=60)]]] = Field(
+        default=None, min_length=2, max_length=google.MAX_OBJECTS)
     hidden: bool = False  # as for generate/photo: kept, but not in the library
     # A repeat gets the pending item instead of waiting for the result.
     wait: ClassVar[bool] = False
@@ -87,23 +91,35 @@ def monthly_limit() -> float:
 
 
 def spent_this_month(db) -> float:
-    """What Google's images cost this month (UTC), for all accounts together.
+    """What Google's images and songs cost this month (UTC), for all accounts
+    together.
 
     Running orders count with their estimate, and so do failed ones that may
     have been billed; for a withheld image Google can charge the input, and
     trying again and again must reach the limit too. Deleting an image does not give money back."""
     month = datetime.utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     rows = db.query(
-        StudioMedia.job_status, StudioMedia.error_code,
+        StudioMedia.model, StudioMedia.job_status, StudioMedia.error_code,
         func.sum(func.coalesce(StudioMedia.cost_usd, StudioMedia.estimated_cost_usd, 0.0)),
     ).filter(
-        StudioMedia.model == google.GOOGLE_MODEL_ID, StudioMedia.created_at >= month,
-    ).group_by(StudioMedia.job_status, StudioMedia.error_code).all()
+        StudioMedia.model.in_((google.GOOGLE_MODEL_ID, google.MUSIC_MODEL_ID)), StudioMedia.created_at >= month,
+    ).group_by(StudioMedia.model, StudioMedia.job_status, StudioMedia.error_code).all()
     return sum(
-        usd or 0.0 for status, code, usd in rows
-        if status != "failed" or code in ("content_blocked", "no_image")
+        usd or 0.0 for model, status, code, usd in rows
+        if status != "failed" or (code in ("content_blocked", "no_image") and model != google.MUSIC_MODEL_ID)
         or error_info(code)["outcome"] in (None, "unknown")
     )
+
+
+def check_budget(db, usd: float) -> None:
+    """Refuse what no longer fits into this month. No await between this and
+    the commit of the order: two at once must not both fit."""
+    limit, spent = monthly_limit(), spent_this_month(db)
+    if spent + usd > limit:
+        raise StudioError(
+            402, f"The monthly limit of ${limit:.2f} for Google's images and music is reached (${spent:.2f} spent).",
+            "budget_exceeded",
+        )
 
 
 @studio.router.get("/api/studio/image-ops")
@@ -117,6 +133,8 @@ def image_ops_status(request: Request) -> Dict[str, Any]:
             "operations": list(get_args(ImageOpRequest.model_fields["operation"].annotation)),
             "upscale_sizes": list(google.UPSCALE_SIDE),
             "max_references": google.MAX_REFERENCES,
+            "max_cutout_objects": google.MAX_OBJECTS,  # by object_names or mask_id
+            "image_import": True,  # needs no key
             "monthly_limit_usd": monthly_limit(),
             "spent_this_month_usd": round(spent_this_month(db), 4),
         }
@@ -143,6 +161,9 @@ def _build(user, req: ImageOpRequest, catalogue: google.Catalogue) -> google.Goo
         if req.image_size == "1K":
             raise StudioError(422, "Upscaling starts at 2K.", "invalid_request")
         return google.build_upscale(source, req.image_size or "2K", catalogue)
+    if req.operation == "cutout" and (req.object_names or req.mask_id):
+        return google.build_objects(
+            source, req.prompt, req.image_size, catalogue, req.object_names, _read(req.mask_id) if req.mask_id else None)
     if req.operation == "cutout":
         return google.build_cutout(source, req.prompt, req.image_size, catalogue)
     if req.operation == "layers":
@@ -172,14 +193,7 @@ async def _image_op(user, req: ImageOpRequest) -> Dict[str, Any]:
             return order.cost
         await approve_cost(_estimate)
 
-        # No await from here to the commit: two orders at once must not both
-        # fit into what is left of the budget.
-        limit, spent = monthly_limit(), spent_this_month(db)
-        if spent + order.cost["usd"] > limit:
-            raise StudioError(
-                402, f"The monthly limit of ${limit:.2f} for Google images is reached (${spent:.2f} spent).",
-                "budget_exceeded",
-            )
+        check_budget(db, order.cost["usd"])
         media_id = f"st_{uuid.uuid4().hex[:12]}"
         media = StudioMedia(
             id=media_id, filename=f"{media_id}.png", media_type="photo", prompt=req.prompt,
@@ -217,7 +231,7 @@ async def _generate(
         found.update(google.parse_search(data))
     read = {
         "layers": partial(google.stack_layers, source=order.source), "vectorize": google.split_vector,
-    }.get(req.operation, google.single)
+    }.get(req.operation, google.stack_objects if order.objects > 1 else google.single)
     async with _build_slot:
         image, extra = await asyncio.to_thread(read, outputs)
         if req.keep_unmasked and order.mask is not None:
@@ -227,12 +241,13 @@ async def _generate(
                 # Paid for: better the image as Google sent it than none.
                 logger.exception("Restoring the unmasked area failed")
     # By order, so only if as many came as were named.
-    names = req.layer_names if req.operation == "layers" and len(req.layer_names or []) == len(extra) - 1 else None
+    names = {"layers": [None, *(req.layer_names or [])], "cutout": req.object_names}.get(req.operation) or []
+    names = names if len(names) == len(extra) else [None] * len(extra)
     # Files first; the rows follow in the commit that completes the main item.
     for index, (role, content) in enumerate(extra):
         part_id = f"st_{uuid.uuid4().hex[:12]}"
         filename = part_id + (".svg" if role == "vector" else studio._image_extension(content, None, None))
-        details: Dict[str, Any] = {"name": names[index - 1] if names and index else None}
+        details: Dict[str, Any] = {"name": names[index]}
         parts.append((part_id, filename, role, details))
         try:
             with open(os.path.join(studio.STUDIO_MEDIA_DIR, filename), "wb") as f:
@@ -279,6 +294,7 @@ def _add_parts(db, main: StudioMedia, parts: List[tuple]) -> None:
             prompt=main.prompt, model=main.model, owner=main.owner, job_status="completed",
             generation_mode=main.generation_mode, parent_media_id=main.id, file_size=os.path.getsize(path),
             thumbnail=details.get("preview"),
+            source_media_id=main.source_media_id, source_media_ids=main.source_media_ids,
         )
         if role != "vector":
             studio._set_image_size(part, path)

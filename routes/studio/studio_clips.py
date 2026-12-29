@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import math
 import os
@@ -399,7 +400,7 @@ async def frames(request: Request, req: FramesRequest) -> Dict[str, Any]:
                 frame = db.merge(StudioMedia(
                     id=frame_id, filename=f"{frame_id}.png", media_type="photo", prompt="", owner=video.owner,
                     job_status="completed", generation_mode="frame", parent_media_id=video.id,
-                    source_media_id=video.id, file_size=os.path.getsize(target),
+                    source_media_id=video.id, source_media_ids=json.dumps([video.id]), file_size=os.path.getsize(target),
                 ))
                 studio._set_image_size(frame, target)
                 db.commit()

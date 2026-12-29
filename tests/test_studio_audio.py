@@ -98,6 +98,9 @@ def studio(monkeypatch, tmp_path):
     for name, value in (("_models", None), ("_models_time", 0.0), ("_models_error_time", 0.0),
                         ("_models_lock", asyncio.Lock())):
         monkeypatch.setattr(sa, name, value)
+    monkeypatch.setattr(sa, "_RETRY_AFTER", 0)
+    monkeypatch.setattr(sa, "_COPY_PATH", str(tmp_path / "speech_models.json"))
+    monkeypatch.delenv("ODYSSEUS_STUDIO_GOOGLE_API_KEY", raising=False)
     monkeypatch.setattr(ff, "is_ffmpeg_available", lambda: False)
     return state
 
@@ -174,7 +177,7 @@ async def test_the_status_says_what_can_be_ordered(studio, monkeypatch):
     ({"model": "nobody/nothing"}, "invalid_request"), ({"model": HEYGEN, "voice": "nadine"}, "invalid_request"),
     ({"model": ORPHEUS, "voice": "tara", "text": "a" * 301}, "invalid_request"),
     ({"model": GEMINI, "voice": "Zephyr"}, "not_configured"),  # its WAV needs ffmpeg
-    ({"operation": "music", "prompt": "calm piano"}, "not_configured"),
+    ({"operation": "music", "model": "google-direct/lyria-4", "prompt": "calm piano"}, "not_configured"),
     ({"max_cost_usd": 0.0001}, "cost_limit"),
     ({"model": SEED, "voice": "Tim", "max_cost_usd": 1}, "cost_limit"),  # billed by the second
 ])
@@ -189,7 +192,7 @@ async def test_without_a_catalogue_nothing_is_ordered(studio):
     refused = await _say()
     assert (refused["error_code"], refused["retryable"]) == ("provider_unavailable", True)
     assert (await sa.audio_status(_request()))["available"] is False
-    assert studio.gets == 2 and studio.posts == []  # not asked again at once
+    assert studio.gets == 4 and studio.posts == []  # tried twice, then not again at once
 
 
 async def test_an_old_catalogue_outlives_an_outage(studio, monkeypatch):

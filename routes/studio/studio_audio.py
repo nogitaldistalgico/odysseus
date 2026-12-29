@@ -1,26 +1,35 @@
-"""Spoken text for films, through OpenRouter's speech API.
+"""Sound for films: spoken text through OpenRouter's speech API and songs from
+Google directly.
 
 Always a job and always with a client_request_id, because every call is paid.
-What a model can do comes from the speech catalogue, what it costs from the
-general one. Laying the result under a film is studio_clips' part.
+What a voice can do comes from the speech catalogue, what it costs from the
+general one. Songs go to Google because OpenRouter documents only a stream of
+raw samples for them; they share the monthly limit of the images. Laying the result under a film is studio_clips' part.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
 import uuid
-from typing import Any, ClassVar, Dict, List, Literal, Optional
+from typing import Any, Awaitable, Callable, ClassVar, Dict, List, Literal, Optional
 
 import httpx
 from fastapi import Request
 from pydantic import Field
 
 import routes.studio.studio_ffmpeg as ff
+import routes.studio.studio_google as google
+import routes.studio.studio_image_ops as image_ops
 import routes.studio.studio_routes as studio
+from core.atomic_io import atomic_write_json
 from core.database import StudioMedia
-from routes.studio.studio_helpers import _media_to_dict, get_openrouter_api_key, require_studio_privilege
+from routes.studio.studio_helpers import (
+    _media_to_dict, get_google_api_key, get_openrouter_api_key, require_studio_privilege,
+)
+from src.constants import DATA_DIR
 from routes.studio.studio_requests import PaidRequest, StudioError, approve_cost, stamp, submit
 
 logger = logging.getLogger(__name__)
@@ -28,8 +37,10 @@ logger = logging.getLogger(__name__)
 SPEECH_URL = "https://openrouter.ai/api/v1/audio/speech"
 _ABILITIES_URL = f"{SPEECH_URL}/models"
 _PRICES_URL = "https://openrouter.ai/api/v1/models?output_modalities=speech"
+_COPY_PATH = os.path.join(DATA_DIR, "studio_speech_models.json")
 MAX_TEXT = 2000
 _TIMEOUT = httpx.Timeout(connect=30.0, read=300.0, write=60.0, pool=30.0)
+_SONG_TIMEOUT = httpx.Timeout(connect=30.0, read=600.0, write=60.0, pool=30.0)
 
 
 class AudioRequest(PaidRequest):
@@ -84,6 +95,27 @@ def read_catalogue(abilities: List[dict], prices: List[dict]) -> List[Dict[str, 
     return models
 
 
+def _load_copy() -> Optional[List[Dict[str, Any]]]:
+    """The last catalogue of an earlier run, so a restart without a connection
+    does not leave the client without voices."""
+    try:
+        with open(_COPY_PATH, encoding="utf-8") as f:
+            models = json.load(f)
+        fields = {"id", "voices", "languages", "usd_per_1000_chars", "max_chars", "format"}
+        return models if models and all(fields <= set(m) for m in models) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+async def _fetch_models() -> List[Dict[str, Any]]:
+    async with httpx.AsyncClient(timeout=15) as client:
+        answers = await asyncio.gather(client.get(_ABILITIES_URL), client.get(_PRICES_URL))
+    for answer in answers:
+        answer.raise_for_status()
+    return read_catalogue(*(a.json()["data"] for a in answers))
+
+
+_RETRY_AFTER = 1.0  # seconds; the first call after a pause is the one that fails
 _models: Optional[List[Dict[str, Any]]] = None
 _models_time = _models_error_time = 0.0
 _models_lock = asyncio.Lock()
@@ -99,15 +131,24 @@ async def speech_models() -> List[Dict[str, Any]]:
                 or now - _models_error_time < studio.STUDIO_MODELS_ERROR_TTL):
             return _models or []
         try:
-            async with httpx.AsyncClient(timeout=15) as client:
-                answers = await asyncio.gather(client.get(_ABILITIES_URL), client.get(_PRICES_URL))
-            for answer in answers:
-                answer.raise_for_status()
-            _models, _models_time = read_catalogue(*(a.json()["data"] for a in answers)), now
+            try:
+                fresh = await _fetch_models()
+            except httpx.TransportError:
+                await asyncio.sleep(_RETRY_AFTER)
+                fresh = await _fetch_models()
         except Exception as e:
             logger.warning("No speech models from OpenRouter: %s", e)
             _models_error_time = now
-        return _models or []
+            if _models is None:
+                _models = await asyncio.to_thread(_load_copy)
+            return _models or []
+        _models, _models_time = fresh, now
+        if fresh:
+            try:
+                await asyncio.to_thread(atomic_write_json, _COPY_PATH, fresh)
+            except Exception as e:
+                logger.warning("The speech models could not be kept: %s", e)
+        return _models
 
 
 async def _speech_model(model_id: str) -> Optional[Dict[str, Any]]:
@@ -126,10 +167,27 @@ def _speech_cost(model: Optional[Dict[str, Any]], text: str) -> Dict[str, Any]:
     }
 
 
+def _song_cost() -> Dict[str, Any]:
+    return {"usd": google.SONG_USD, "basis": "one song, whatever its length", "sku": "request"}
+
+
+def music_models() -> List[Dict[str, Any]]:
+    """Empty when nothing can be ordered: no key, or a limit of zero."""
+    if not get_google_api_key() or image_ops.monthly_limit() <= 0:
+        return []
+    shortest, longest = google.SONG_SECONDS
+    return [{
+        "id": google.MUSIC_MODEL_ID, "usd_per_song": google.SONG_USD,
+        "min_seconds": shortest, "max_seconds": longest,
+    }]
+
+
 async def estimate(operation: str, model: str, text: str) -> Dict[str, Any]:
     """For estimate-cost."""
     if operation == "music":
-        return {"usd": None, "basis": "music is not available", "sku": None}
+        if model != google.MUSIC_MODEL_ID:
+            return {"usd": None, "basis": "unknown music model", "sku": None}
+        return _song_cost()
     return _speech_cost(await _speech_model(model), text.strip())
 
 
@@ -147,7 +205,7 @@ async def audio_status(request: Request) -> Dict[str, Any]:
         "available": has_key and bool(models),
         "mix": ff.is_ffmpeg_available(),
         "speech_models": [{k: v for k, v in m.items() if k != "format"} for m in models],
-        "music_models": [],
+        "music_models": music_models(),  # "available" is about voices
     }
 
 
@@ -157,13 +215,12 @@ async def audio_status(request: Request) -> Dict[str, Any]:
 @studio.router.post("/api/studio/audio")
 async def audio(request: Request, req: AudioRequest):
     user = require_studio_privilege(request)
-    return await studio._paid(user, "audio", req, lambda: _speech(user, req))
+    order = _music if req.operation == "music" else _speech
+    return await studio._paid(user, "audio", req, lambda: order(user, req))
 
 
 async def _prepare_speech(req: AudioRequest) -> tuple:
     """``(payload, model)``; refuses what the provider would refuse anyway."""
-    if req.operation == "music":
-        raise StudioError(400, "Music cannot be generated here yet.", "not_configured")
     text = req.text.strip()
     if not text:
         raise StudioError(422, "text is required for speech.", "invalid_request")
@@ -200,37 +257,88 @@ async def _speech(user, req: AudioRequest) -> Dict[str, Any]:
             raise StudioError(
                 400, "OpenRouter API key not configured. Add OpenRouter in Settings -> Models.", "not_configured")
         await approve_cost(_estimate)
-        media_id = f"sta_{uuid.uuid4().hex[:12]}"
-        media = StudioMedia(
-            id=media_id, filename=f"{media_id}.mp3", media_type="audio", prompt=payload["input"],
-            model=req.model, owner=user, job_status="pending", generation_mode="speech",
-        )
-        stamp(media)
-        db.add(media)
-        db.commit()
-        # Same rule as for photos: no await between the commit and this.
-        task = asyncio.create_task(_run(media_id, api_key, payload, cost["usd"]))
-        studio._local_photo_jobs[media_id] = (task, None)
-        return {**_media_to_dict(media), "ignored_parameters": ["language"] if req.language else []}
+        media = _start(db, user, req, payload["input"], cost["usd"], lambda i: _speak(i, api_key, payload))
+        return {**media, "ignored_parameters": ["language"] if req.language else []}
     finally:
         db.close()
 
 
-async def _run(media_id: str, api_key: str, payload: dict, usd: Optional[float]) -> None:
+async def _speak(media_id: str, api_key: str, payload: dict) -> tuple:
+    async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        resp = await submit(
+            client, SPEECH_URL, payload=payload, source="OpenRouter API", max_text=500, headers={
+                "Authorization": f"Bearer {api_key}", "HTTP-Referer": studio.STUDIO_REFERER,
+                "X-OpenRouter-Title": "Odysseus Studio",
+            })
+    return await _store(media_id, resp.content, payload["response_format"])
+
+
+async def _music(user, req: AudioRequest) -> Dict[str, Any]:
+    prompt = req.prompt.strip()
+    if not prompt:
+        raise StudioError(422, "prompt is required for music.", "invalid_request")
+    if req.model != google.MUSIC_MODEL_ID:
+        raise StudioError(422, f"'{req.model}' cannot make music here; use {google.MUSIC_MODEL_ID}.", "invalid_request")
+    api_key = get_google_api_key()
+    if not api_key:
+        raise StudioError(
+            400, "Google API key not configured. Set ODYSSEUS_STUDIO_GOOGLE_API_KEY on the server.", "not_configured")
+
+    async def _estimate():
+        return _song_cost()
+
+    db = studio.SessionLocal()
+    try:
+        await approve_cost(_estimate)
+        image_ops.check_budget(db, google.SONG_USD)
+        return _start(db, user, req, prompt, google.SONG_USD, lambda i: _sing(i, api_key, prompt))
+    finally:
+        db.close()
+
+
+async def _sing(media_id: str, api_key: str, prompt: str) -> tuple:
+    async with httpx.AsyncClient(timeout=_SONG_TIMEOUT) as client:
+        resp = await submit(
+            client, google.MUSIC_URL, payload={"contents": [{"role": "user", "parts": [{"text": prompt}]}]},
+            headers={"x-goog-api-key": api_key}, source="Google", error_status=502, max_text=500,
+            classify=google.error_code,
+        )
+    mime, content = google.parse_outputs(resp.json(), "audio")[0]
+    if "wav" in mime:
+        return await _store(media_id, content, "wav")
+    # Untouched: it carries Google's mark that a machine made it.
+    filename = f"{media_id}.mp3"
+    path = os.path.join(studio.STUDIO_MEDIA_DIR, filename)
+    await asyncio.to_thread(_write, path, content)
+    return filename, await ff.get_video_info(path) if ff.is_ffmpeg_available() else {}
+
+
+def _start(
+    db, user, req: AudioRequest, prompt: str, usd: Optional[float], produce: Callable[[str], Awaitable[tuple]],
+) -> Dict[str, Any]:
+    """Store the pending item and start its job. Not async on purpose: nothing
+    may come between the check of the budget, the commit and the task."""
+    media_id = f"sta_{uuid.uuid4().hex[:12]}"
+    media = StudioMedia(
+        id=media_id, filename=f"{media_id}.mp3", media_type="audio", prompt=prompt,
+        model=req.model, owner=user, job_status="pending", generation_mode=req.operation,
+    )
+    stamp(media)
+    db.add(media)
+    db.commit()
+    studio._local_photo_jobs[media_id] = (asyncio.create_task(_run(media_id, produce, usd)), None)
+    return _media_to_dict(media)
+
+
+async def _run(media_id: str, produce: Callable[[str], Awaitable[tuple]], usd: Optional[float]) -> None:
     filename = error = error_code = None
     info: dict = {}
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            resp = await submit(
-                client, SPEECH_URL, payload=payload, source="OpenRouter API", max_text=500, headers={
-                    "Authorization": f"Bearer {api_key}", "HTTP-Referer": studio.STUDIO_REFERER,
-                    "X-OpenRouter-Title": "Odysseus Studio",
-                })
-        filename, info = await _store(media_id, resp.content, payload["response_format"])
+        filename, info = await produce(media_id)
     except StudioError as e:
         error, error_code = str(e.detail), e.error_code
     except Exception as e:
-        logger.exception("Speech job %s failed", media_id)
+        logger.exception("Audio job %s failed", media_id)
         error, error_code = str(e) or type(e).__name__, "provider_error"
 
     # Synchronous from here on: the row is final before the task leaves the map.
@@ -246,7 +354,7 @@ async def _run(media_id: str, api_key: str, payload: dict, usd: Optional[float])
             m.job_status, m.error, m.error_code = "failed", error[:2000], error_code
         db.commit()
     except Exception:
-        logger.exception("Saving speech job %s failed", media_id)
+        logger.exception("Saving audio job %s failed", media_id)
     finally:
         db.close()
         studio._local_photo_jobs.pop(media_id, None)
@@ -257,7 +365,7 @@ async def _store(media_id: str, content: bytes, audio_format: str) -> tuple:
 
     An MP3 is only repackaged: a streamed one does not say how long it is, and
     a film is timed by that length."""
-    unusable = StudioError(502, "OpenRouter returned no usable sound.", "provider_error")
+    unusable = StudioError(502, "The provider returned no usable sound.", "provider_error")
     if not content or content.lstrip()[:1] == b"{":
         raise unusable
     base = os.path.join(studio.STUDIO_MEDIA_DIR, media_id)

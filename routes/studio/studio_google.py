@@ -31,6 +31,13 @@ GOOGLE_MODEL_ID = f"google-direct/{GOOGLE_MODEL}"
 # v1beta: imageMetadata, imageConfig.task and 8K are not in v1.
 GOOGLE_URL = f"https://{GOOGLE_HOST}/v1beta/models/{GOOGLE_MODEL}:generateContent"
 
+# Songs come from the same API and are billed to the same key.
+MUSIC_MODEL = "lyria-4"
+MUSIC_MODEL_ID = f"google-direct/{MUSIC_MODEL}"
+MUSIC_URL = f"https://{GOOGLE_HOST}/v1beta/models/{MUSIC_MODEL}:generateContent"
+SONG_USD = 0.10  # whatever its length; a refused one is free
+SONG_SECONDS = (45, 300)
+
 # The same model in OpenRouter's catalogue: the source for its prices and
 # shapes, since Google publishes neither in a machine-readable form.
 CATALOGUE_ID = f"google/{GOOGLE_MODEL}"
@@ -39,6 +46,7 @@ INPUT_IMAGE_TOKENS = pricing.REFERENCE_TOKENS[CATALOGUE_ID]
 # Layers think at the highest level; the first real order took about 12,000 tokens.
 _LAYER_THINKING = 20 * pricing.THINKING_ALLOWANCE
 MAX_LAYERS = 6  # with the background
+MAX_OBJECTS = 6  # cut out in one order
 _SVG_IMAGES = 6
 
 
@@ -116,11 +124,12 @@ class GoogleOrder(NamedTuple):
     # The source and the mask at its size, to put untouched areas back.
     source: Any = None
     mask: Any = None
+    objects: int = 1  # cutout: how many were asked for
 
 
 def estimate(
     operation: str, image_size: str, input_images: int, prompt: str = "", layer_count: Optional[int] = None,
-    catalogue: Catalogue = DEFAULTS,
+    catalogue: Catalogue = DEFAULTS, objects: int = 1,
 ) -> Dict[str, Any]:
     """The most one order should cost in USD. Google publishes every price but
     not how long the model thinks or how many layers it really returns."""
@@ -128,10 +137,11 @@ def estimate(
     # must not lower what an order is allowed to cost here.
     catalogue = Catalogue(*map(max, catalogue[:4], DEFAULTS[:4]), catalogue.aspect_ratios)
     # The model does not always keep to the number of layers: one spare.
-    images = {"layers": (layer_count or MAX_LAYERS) + 1, "vectorize": _SVG_IMAGES}.get(operation, 1)
+    images = {"layers": (layer_count or MAX_LAYERS) + 1, "vectorize": _SVG_IMAGES}.get(
+        operation, objects + 1 if objects > 1 else 1)
     text = {
         "upscale": 0, "layers": _LAYER_THINKING, "vectorize": catalogue.max_text_tokens, "generate": _SEARCH_THINKING,
-    }.get(operation, pricing.THINKING_ALLOWANCE)
+    }.get(operation, _LAYER_THINKING if objects > 1 else pricing.THINKING_ALLOWANCE)
     usd = images * IMAGE_TOKENS[image_size] * catalogue.image_usd + input_images * INPUT_IMAGE_TOKENS * catalogue.input_usd
     basis = f"{images} {image_size} image{'s' if images > 1 else ''} + {input_images} input images"
     if operation != "upscale":
@@ -353,15 +363,16 @@ def _own_size(image) -> str:
 
 def _whole_image_order(
     operation: str, source: bytes, instruction: str, prompt: str, image_size: Optional[str],
-    config: Dict[str, Any], catalogue: Catalogue, layer_count: int = 4, **generation,
+    config: Dict[str, Any], catalogue: Catalogue, layer_count: int = 4, marked=None, objects: int = 1, **generation,
 ) -> GoogleOrder:
     image, part = _as_sent(source, "source", _UPSCALE_MAX_PIXELS)
     _check_ratio(image.width, image.height, "source")
     size = image_size or _own_size(image)
     text = f"{instruction} {prompt}".strip()
+    parts = [part, *([_part(_png(marked), "image/png")] if marked is not None else []), {"text": text}]
     return GoogleOrder(
         {
-            "contents": [{"role": "user", "parts": [part, {"text": text}]}],
+            "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {
                 "responseModalities": ["TEXT", "IMAGE"],
                 "imageConfig": {"aspectRatio": _nearest_ratio(
@@ -369,7 +380,7 @@ def _whole_image_order(
                 **generation,
             },
         },
-        estimate(operation, size, 1, text, layer_count, catalogue), image,
+        estimate(operation, size, len(parts) - 1, text, layer_count, catalogue, objects), image, objects=objects,
     )
 
 
@@ -383,6 +394,101 @@ def build_cutout(
         "cutout", source,
         "Isolate one object from this image and leave everything around it empty. Keep its shape, colours, "
         "details and position exactly as they are. The object:", subject, image_size, {"background": "TRANSPARENT"}, catalogue,
+    )
+
+
+def _marks(mask) -> List[Tuple[float, float, float, float]]:
+    """The frames around the separate white areas of a mask as shares of the
+    image, left to right. Specks are ignored."""
+    from PIL import Image
+    scale = min(1.0, 256 / max(mask.size))
+    width, height = (max(1, round(side * scale)) for side in mask.size)
+    small = mask.resize((width, height), Image.Resampling.BOX).tobytes()
+    seen, frames = bytearray(width * height), []
+    for start in range(width * height):
+        if seen[start] or not small[start]:
+            continue
+        seen[start] = 1
+        area, todo = [], [start]
+        while todo:
+            at = todo.pop()
+            area.append(at)
+            x, y = at % width, at // width
+            for near_y in range(max(0, y - 1), min(height, y + 2)):
+                for near_x in range(max(0, x - 1), min(width, x + 2)):
+                    near = near_y * width + near_x
+                    if small[near] and not seen[near]:
+                        seen[near] = 1
+                        todo.append(near)
+        if len(area) < max(4, width * height // 10_000):
+            continue
+        xs, ys = [at % width for at in area], [at // width for at in area]
+        frames.append((min(xs) / width, min(ys) / height, (max(xs) + 1) / width, (max(ys) + 1) / height))
+    return sorted(frames)
+
+
+def _with_frames(image, frames):
+    """A copy of *image* with a red frame around every marked object, numbered
+    if there are several. Google documents exactly this kind of markup."""
+    from PIL import Image, ImageDraw, ImageFont
+    rgba = image.convert("RGBA")
+    marked = Image.alpha_composite(Image.new("RGBA", rgba.size, (255, 255, 255, 255)), rgba).convert("RGB")
+    draw = ImageDraw.Draw(marked)
+    line = max(3, max(marked.size) // 250)
+    font = ImageFont.load_default(size=max(16, max(marked.size) // 30))
+    for number, (left, top, right, bottom) in enumerate(frames, 1):
+        box = (max(0, left * marked.width - 2 * line), max(0, top * marked.height - 2 * line),
+               min(marked.width - 1, right * marked.width + 2 * line),
+               min(marked.height - 1, bottom * marked.height + 2 * line))
+        draw.rectangle(box, outline=(255, 0, 0), width=line)
+        if len(frames) > 1:
+            label = draw.textbbox((box[0] + 2 * line, box[1] + 2 * line), str(number), font=font)
+            draw.rectangle((label[0] - line, label[1] - line, label[2] + line, label[3] + line), fill=(255, 0, 0))
+            draw.text((box[0] + 2 * line, box[1] + 2 * line), str(number), fill=(255, 255, 255), font=font)
+    return marked
+
+
+def build_objects(
+    source: bytes, prompt: str, image_size: Optional[str], catalogue: Catalogue = DEFAULTS,
+    names: Optional[List[str]] = None, mask: Optional[bytes] = None,
+) -> GoogleOrder:
+    """Cut out the objects called *names*, or those painted white in *mask*."""
+    names = [" ".join(n.split()) for n in names or []]
+    if names and mask is not None:
+        raise _refuse("Name the objects or mark them, not both.")
+    marked, keep = None, (
+        "Leave everything around it empty. Keep its shape, colours, details, position and size exactly as they are.")
+    if mask is None:
+        if not all(names) or not 2 <= len(names) <= MAX_OBJECTS:
+            raise _refuse(f"object_names takes 2 to {MAX_OBJECTS} names, none of them empty.")
+        count = len(names)
+        objects = ", ".join(f"({i}) {name}" for i, name in enumerate(names, 1))
+        first = "this image"
+    else:
+        image, _, _ = _open(source, "source", _UPSCALE_MAX_PIXELS)
+        frames = _marks(_mask_for(mask, image.size))
+        count = len(frames)
+        if not frames:
+            raise _refuse("The marked areas are too small.")
+        if count > MAX_OBJECTS:
+            raise _refuse(f"{count} separate areas are marked; at most {MAX_OBJECTS} objects are possible.")
+        marked = _with_frames(image, frames)
+        objects = ", ".join(f"({i}) the object in red frame {i}" for i in range(1, count + 1))
+        first = "Image 1"
+    seen = "" if marked is None else (
+        "Image 1 is the clean original. Image 2 is a copy with "
+        f"{'a red frame around one object' if count == 1 else f'{count} numbered red frames, each around one object'}. ")
+    if count == 1:
+        ask = f"{seen}Isolate only the object in the red frame from Image 1. {keep}"
+    else:
+        ask = (f"{seen}Extract {count} separate full-canvas cutouts from {first}, returning one image per object in "
+               f"this order: {objects}. For each: {keep[0].lower()}{keep[1:]}")
+    if marked is not None:
+        ask += " Do not include the frames, the numbers or anything next to an object."
+    more = {"thinkingConfig": {"thinkingLevel": "HIGH"}} if count > 1 else {}
+    return _whole_image_order(
+        "cutout", source, ask, prompt, image_size, {"background": "TRANSPARENT"}, catalogue,
+        marked=marked, objects=count, **more,
     )
 
 
@@ -450,9 +556,9 @@ def error_code(status: int, body: Any) -> str:
     return "invalid_request"
 
 
-def parse_outputs(data: Any) -> List[Tuple[str, bytes]]:
-    """``(mime type, bytes)`` of every finished image in Google's order,
-    without the drafts of the thinking phase."""
+def parse_outputs(data: Any, kind: str = "image") -> List[Tuple[str, bytes]]:
+    """``(mime type, bytes)`` of every finished image (or ``"audio"``) in
+    Google's order, without the drafts of the thinking phase."""
     data = data if isinstance(data, dict) else {}
     candidates = data.get("candidates") or []
     if not candidates:
@@ -463,17 +569,17 @@ def parse_outputs(data: Any) -> List[Tuple[str, bytes]]:
     candidate = candidates[0]
     reason = candidate.get("finishReason")
     if reason in _BLOCKED:
-        raise StudioError(502, f"Google's content filter withheld the image ({reason}).", "content_blocked")
+        raise StudioError(502, f"Google's content filter withheld the {kind} ({reason}).", "content_blocked")
     images = [
         (part["inlineData"]["mimeType"], base64.b64decode(part["inlineData"]["data"]))
         for part in (candidate.get("content") or {}).get("parts") or []
         if isinstance(part, dict) and part.get("inlineData") and not part.get("thought")
-        and str(part["inlineData"].get("mimeType", "")).startswith("image/")
+        and str(part["inlineData"].get("mimeType", "")).startswith(f"{kind}/")
     ]
     if not images:
         # Not billed without a stream, except after STOP.
         code = "provider_error" if reason in (None, "STOP", "MAX_TOKENS") else "no_image"
-        raise StudioError(502, f"Google returned no image ({reason}). {candidate.get('finishMessage') or ''}".strip(), code)
+        raise StudioError(502, f"Google returned no {kind} ({reason}). {candidate.get('finishMessage') or ''}".strip(), code)
     return images
 
 
@@ -629,6 +735,21 @@ def stack_layers(outputs: List[Tuple[str, bytes]], source=None) -> Result:
     for data in images[1:]:
         canvas = lay_over(canvas, _layer(data))
     return Result(_png(canvas), [("layer" if i else "background", data) for i, data in enumerate(images)])
+
+
+def stack_objects(outputs: List[Tuple[str, bytes]]) -> Result:
+    """Every cutout as it came, and all of them together as the main image."""
+    images = [data for mime, data in outputs if mime != "image/svg+xml"]
+    canvas = None
+    for data in images:
+        try:
+            cutout = _open(data, "cutout", _UPSCALE_MAX_PIXELS)[0].convert("RGBA")
+        except StudioError as e:
+            raise StudioError(502, f"Google returned an unusable cutout. {e.detail}", "provider_error")
+        canvas = cutout if canvas is None else lay_over(canvas, cutout)
+    if canvas is None:
+        raise StudioError(502, "Google returned no cutouts.", "provider_error")
+    return Result(_png(canvas), [("object", data) for data in images])
 
 
 def preview_part(role: str, data: bytes) -> Tuple[bytes, Optional[List[float]]]:

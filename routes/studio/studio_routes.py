@@ -625,6 +625,7 @@ class CostEstimateRequest(BaseModel):
     quality: Optional[str] = None
     output_count: int = Field(default=1, ge=1, le=10)
     # One of image-ops; resolution is then the size of the result.
+    object_count: Optional[int] = Field(default=None, ge=1, le=6)  # cutout by object_names or mask_id
     operation: Optional[Literal["inpaint", "upscale", "cutout", "layers", "vectorize", "generate", "edit_video",
                                 "extend_video", "speech", "music"]] = None
     source_video_id: Optional[str] = None  # edit_video, extend_video: its length counts
@@ -730,12 +731,14 @@ async def _estimate(req: CostEstimateRequest) -> Dict[str, Any]:
         if size not in google.IMAGE_TOKENS:
             raise HTTPException(422, f"Unknown resolution '{req.resolution}'.")
         # The source always goes along, for an edit also its mask.
-        inputs = {"inpaint": 2, "generate": 0}.get(req.operation, 1)
+        objects = (req.object_count or 1) if req.operation == "cutout" else 1
+        # Marked objects need a second copy of the source.
+        inputs = {"inpaint": 2, "generate": 0, "cutout": 2 if req.object_count else 1}.get(req.operation, 1)
         if req.operation in ("inpaint", "generate"):
             inputs += max(0, req.reference_image_count)
         return {
             **google.estimate(
-                req.operation, size, inputs, req.prompt, req.layer_count, await _google_catalogue()),
+                req.operation, size, inputs, req.prompt, req.layer_count, await _google_catalogue(), objects),
             "model": google.GOOGLE_MODEL_ID, "duration": None, "currency": "USD",
         }
 
@@ -1360,10 +1363,12 @@ async def _call_openrouter_photo(client, headers: dict, payload: dict) -> tuple:
     return img_resp.content, img_resp.headers.get("content-type"), url_data, reported_cost(data)
 
 
-def _photo_source_ids(db, req: PhotoGenRequest, user) -> List[str]:
-    """Ids of the caller's Studio items this photo is based on; uploads have none."""
-    wanted = [m.strip() for m in (req.base_media_id or "").split(",")]
-    wanted += [r.id for r in req.media_references or []]
+def _photo_source_ids(db, req: BaseModel, user) -> List[str]:
+    """Ids of the caller's Studio items this photo or video is based on, the
+    video it continues or changes first; uploads have none."""
+    wanted = [getattr(req, "source_video_id", None)]
+    wanted += [m.strip() for m in (getattr(req, "base_media_id", None) or "").split(",")]
+    wanted += [r.id for r in getattr(req, "media_references", None) or []]
     return _owned_media_ids(db, wanted, user)
 
 
@@ -1382,6 +1387,11 @@ def _set_sources(media: StudioMedia, source_ids: List[str]) -> None:
     if source_ids:
         media.source_media_id = source_ids[0]
         media.source_media_ids = json.dumps(source_ids)
+
+
+def _list_sources(media: StudioMedia, source_ids: List[str]) -> None:
+    """Only the full list: source_media_id says which video is continued."""
+    media.source_media_ids = json.dumps(source_ids) if source_ids else None
 
 
 def _set_cost(media: StudioMedia, cost: Optional[float], basis: str = "provider") -> None:
@@ -1946,6 +1956,7 @@ async def _generate_video(user, req: VideoGenRequest):
                     f.write(vid_resp.content)
                 new_media.file_size = os.path.getsize(filepath)
 
+            _list_sources(new_media, _photo_source_ids(db, req, user))
             stamp(new_media)
             db.add(new_media)
             db.commit()
@@ -2610,6 +2621,7 @@ async def _extend_video(user, req: VideoExtendRequest):
                     except Exception as e:
                         logger.warning("Concatenation failed, keeping segment only: %s", e)
 
+            _list_sources(new_media, _photo_source_ids(db, req, user))
             stamp(new_media)
             db.add(new_media)
             db.commit()
@@ -2779,6 +2791,7 @@ async def _edit_video(user, req: VideoEditRequest):
                     except Exception:
                         pass
 
+            _list_sources(new_media, _photo_source_ids(db, req, user))
             stamp(new_media)
             db.add(new_media)
             db.commit()
@@ -3061,3 +3074,4 @@ import routes.studio.studio_audio  # noqa: E402,F401
 import routes.studio.studio_clips  # noqa: E402,F401
 import routes.studio.studio_image_ops  # noqa: E402,F401
 import routes.studio.studio_compose  # noqa: E402,F401
+import routes.studio.studio_import  # noqa: E402,F401
