@@ -1,7 +1,7 @@
 """The voice of a character: a short recording that some video models imitate.
 
 It is somebody's voice, so it is only ever handed to its owner, and leaves this
-server only with an order that asks for it (use_character_voices). The
+server only with an order that names it (voice_character_ids). The
 provider takes it from a public address alone. It gets a signed link of half
 an hour to a copy under a random name, which is deleted when the order is over
 or failed. What a crash leaves behind, the background loop deletes.
@@ -172,8 +172,8 @@ class Speaker(NamedTuple):
 
 
 def speakers(db, req, model: str, user) -> List[Speaker]:
-    """Whose voices go along, in the order of character_ids. Refuses whatever
-    would be paid for without the voice that was asked for."""
+    """Whose voices go along, exactly as named and in that order. Refuses
+    whatever would be paid for without a voice that was asked for."""
     def refuse(message: str):
         raise StudioError(422, message, "invalid_request")
 
@@ -187,16 +187,19 @@ def speakers(db, req, model: str, user) -> List[Speaker]:
     if req.generate_audio is False:
         refuse("generate_audio is off, so nobody can speak.")
     found, seconds = [], 0.0
-    for char_id in dict.fromkeys(req.character_ids or []):
+    if len(set(req.voice_character_ids)) != len(req.voice_character_ids):
+        refuse("A character is named twice in voice_character_ids.")
+    for char_id in req.voice_character_ids:
         c = db.query(StudioCharacter).filter(StudioCharacter.id == char_id, StudioCharacter.owner_id == user).first()
-        if c is None or not c.voice_file or not c.voice_enabled:
-            continue
+        # A foreign character looks like one that does not exist.
+        if c is None or char_id not in (req.character_ids or []):
+            refuse(f"{char_id} is not one of the characters of this video.")
+        if not c.voice_file or not c.voice_enabled:
+            refuse(f"{c.name} has no voice that is switched on.")
         if not os.path.isfile(_path(c)):
             refuse(f"The recording of {c.name} is missing; please record it again.")
         found.append(Speaker(c.id, _path(c)))
         seconds += c.voice_seconds or 0.0
-    if not found:
-        refuse("None of these characters has a voice that is switched on.")
     if len(found) > MAX_VOICES or seconds > MAX_SECONDS + _ROUNDING:
         refuse(f"At most {MAX_VOICES} voices of together {MAX_SECONDS:g} seconds are possible; "
                f"these are {len(found)} with {seconds:.1f} seconds.")

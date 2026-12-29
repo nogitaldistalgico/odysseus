@@ -103,8 +103,9 @@ def _character(char_id, user="alice"):
 
 async def _video(**fields):
     return await sr.generate_video(_request(), sr.VideoGenRequest(**{
-        "prompt": "hello", "model": WAN3, "upload_method": "base64", "use_character_voices": True,
-        "character_ids": ["char_b", "char_none", "char_off", "char_a"], "duration": 5, **fields}))
+        "prompt": "hello", "model": WAN3, "upload_method": "base64", "duration": 5,
+        "character_ids": ["char_a", "char_none", "char_off", "char_b"], "voice_character_ids": ["char_b", "char_a"],
+        **fields}))
 
 
 
@@ -202,15 +203,27 @@ async def test_the_voices_go_along_in_order_and_are_deleted_afterwards(voices, m
     assert len(voices.deleted) == 2
 
 
-async def test_without_the_wish_nothing_leaves(voices):
-    media = await _video(use_character_voices=False)
+async def test_who_is_only_seen_is_not_heard(voices):
+    media = await _video(voice_character_ids=["char_a"])
+    assert media["voice_character_ids"] == ["char_a"]
+    assert [content for content, _ in voices.stored.values()] == [b"char_a"]
+    # Still in the picture.
+    assert sum(r["type"] == "image_url" for r in voices.studio.posts[0]["input_references"]) == 4
+
+
+@pytest.mark.parametrize("wish", [None, []])
+async def test_without_the_wish_nothing_leaves(voices, wish):
+    media = await _video(voice_character_ids=wish)
     assert media["voice_character_ids"] is None and voices.stored == {} and not voices.deleted
     assert "generate_audio" not in voices.studio.posts[0]
 
 
 @pytest.mark.parametrize("fields", [
-    {"model": WAN}, {"generate_audio": False}, {"character_ids": []}, {"character_ids": ["char_off", "char_none"]},
-    {"character_ids": ["char_bob"]}, {"character_ids": ["char_a", "char_long"]}, {"base_media_id": "st_x"},
+    {"model": WAN}, {"generate_audio": False}, {"character_ids": []}, {"character_ids": ["char_a"]},
+    {"voice_character_ids": ["char_a", "char_off"]}, {"voice_character_ids": ["char_none"]},
+    {"voice_character_ids": ["char_a", "char_a"]}, {"voice_character_ids": ["char_gone"]},
+    {"character_ids": ["char_bob"], "voice_character_ids": ["char_bob"]},
+    {"character_ids": ["char_a", "char_long"], "voice_character_ids": ["char_a", "char_long"]}, {"base_media_id": "st_x"},
     {"media_references": [{"id": "st_x", "role": "first_frame"}]},
     {"media_references": [{"id": "st_x", "role": "last_frame"}]}, {"max_cost_usd": 0.01},
 ])

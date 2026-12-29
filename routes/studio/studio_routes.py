@@ -112,8 +112,9 @@ class VideoGenRequest(PaidRequest):
     size: Optional[str] = None
     generate_audio: Optional[bool] = None
     upload_method: str = "s3"
-    # The recordings of the characters go along as their voices (studio_voices).
-    use_character_voices: bool = False
+    # Those of character_ids who speak: their recordings go along in this
+    # order (studio_voices). Who is only seen is left out.
+    voice_character_ids: Optional[List[str]] = None
 
 class VideoExtendRequest(PaidRequest):
     source_video_id: str
@@ -1768,7 +1769,7 @@ async def _generate_video(user, req: VideoGenRequest):
             raise HTTPException(400, "No video model specified. Set a default in Settings -> Studio or pass a model.")
 
         from routes.studio import studio_voices as voices
-        speakers = voices.speakers(db, req, target_model, user) if req.use_character_voices else []
+        speakers = voices.speakers(db, req, target_model, user) if req.voice_character_ids else []
         local = is_local_model_id(target_model)
         if local:
             # A local endpoint (model id "local/<endpoint_id>/<model>") takes
