@@ -73,7 +73,7 @@ Alle Felder sind freiwillig. Ohne sie antworten die Routen wie zuvor. Code: `rou
 - **`max_cost_usd`**: Geprüft wird die fertige Anfrage kurz vor dem Absenden. Was sie offen lässt (Länge, Auflösung, Ton), zählt mit dem höchsten veröffentlichten Preis. Liegt der Betrag darüber oder ist er unbekannt, kommt 422, und die Kennung bleibt frei. `estimated_cost_usd` am Medium nennt diesen Höchstbetrag.
 - **`estimate-cost`** schätzt auch Bilder, mit den Preisen aus `/api/v1/images/models/{id}/endpoints`. Lässt der veröffentlichte Preis etwas offen, ist `usd` `null`, `basis` nennt den Grund und `usd_range` die Spanne. `cost_usd` am Medium steht nur dort, wenn der Anbieter die Kosten gemeldet hat.
 - **`resolution`, `aspect_ratio`, `background`, `quality`, `output_format`** gehen bei OpenRouter-Bildern nur raus, wenn der Client sie ausdrücklich schickt und das Modell sie führt. Der Rest steht in `ignored_parameters`. `reference_quality: "original"` schickt Vorlagen unverkleinert.
-- `source_media_id` und `source_media_ids` nennen auch bei Bildern die verwendeten Studio-Medien.
+- `source_media_ids` nennt bei Bildern, Videos, Filmen, Einzelbildern und Teilbildern alle direkten Vorlagen aus dem Studio, bei verlängerten und geänderten Videos die Vorlage zuerst. Tonspuren, Charakterbilder und Uploads stehen nicht darin. Bei Medien von vor dem 29.12.2026 kann das Feld fehlen. `source_media_id` ist das ältere Einzelfeld, bei neu erzeugten Videos bleibt es leer.
 - API-Tokens brauchen für alle Studio-Routen das Recht `chat`.
 
 `hidden: true` bei `generate/photo` hält Zwischenschritte aus der Bibliothek heraus. Sonst verhält sich das Bild wie jedes andere, `PATCH /api/studio/media/{id}` mit `hidden: false` nimmt es auf.
@@ -93,11 +93,12 @@ Tests: `tests/test_studio_paid_requests.py`.
 - `generate` erzeugt ein neues Bild und lässt das Modell vorher bei Google nachschlagen. `search` ist Pflicht: `"web"` für Fakten, `"image"` für Bilder als Sehvorlage, oder beides. Freiwillig: `reference_ids` (bis 14), `aspect_ratio`, `image_size` (Standard 1K), `hidden`. Bilder echter Menschen findet Googles Bildersuche nicht.
 - Das fertige Bild trägt dann `search` mit `queries`, `sources` (`kind`, `title`, `url` der Webseite) und `suggestions_html`, sonst `null`. Googles Bedingungen verlangen, die Suchvorschläge unverändert und die Quellen als direkte Links beim Bild zu zeigen. `suggestions_html` ist fremdes HTML und gehört in einen abgeschotteten Rahmen ohne Skripte (`searchSection` in `static/js/studio/payload.js`). Bei Suchen speichert Google Prompt, Vorlagen und Ergebnis 30 Tage.
 - Google berechnet jede einzelne Suche (5.000 im Monat frei, danach 14 $ je 1.000) und bietet keine Begrenzung. Die Schätzung enthält 5 Suchen, `cost_usd` nur die Token.
+- `cutout` stellt mit `object_names` (2 bis 6 Namen) oder `mask_id` mehrere Objekte auf einmal frei. In der Maske ist jede zusammenhängende weiße Fläche ein Objekt (höchstens 6, winzige Flecken zählen nicht), der Server zeichnet daraus nummerierte rote Rahmen auf eine Kopie. Ab zwei Objekten stehen sie einzeln mit `role: "object"` in `outputs`, das Hauptbild zeigt alle zusammen. Google hält die Anzahl nicht immer ein. `max_cutout_objects` in `GET /api/studio/image-ops` zeigt, dass der Server das kann. Preis vorab: `estimate-cost` mit `object_count`.
 - Vorlagen gehen in voller Größe raus. Was Google ablehnen oder umsonst berechnen würde, wird vorher mit 422 abgewiesen.
-- Monatsgrenze für alle Konten zusammen: `ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD`, Standard 10, 0 schaltet ab. Laufende und möglicherweise berechnete Aufträge zählen mit. `GET /api/studio/image-ops` zeigt Verfügbarkeit, Grenze und Verbrauch.
+- Monatsgrenze für alle Konten zusammen, gemeinsam für Bilder und Musik: `ODYSSEUS_STUDIO_GOOGLE_MONTHLY_LIMIT_USD`, Standard 10, 0 schaltet ab. Laufende und möglicherweise berechnete Aufträge zählen mit. `GET /api/studio/image-ops` zeigt Verfügbarkeit, Grenze und Verbrauch.
 - Preis vorab: `estimate-cost` mit `operation`.
 
-Tests: `tests/test_studio_google.py`, `tests/test_studio_image_ops.py`, `tests/test_studio_search.py`.
+Tests: `tests/test_studio_google.py`, `tests/test_studio_image_ops.py`, `tests/test_studio_search.py`, `tests/test_studio_objects.py`.
 
 ## Media Studio: Ebenen zusammensetzen
 
@@ -108,6 +109,10 @@ Tests: `tests/test_studio_google.py`, `tests/test_studio_image_ops.py`, `tests/t
 - Sofort abgelehnt werden fremde oder fehlende Kennungen (404), alles außer fertigen Bildern und Ebenen, deren Seitenverhältnis mehr als 2 % vom Hintergrund abweicht (422). Eine Ebene ohne jede Transparenz würde alles darunter verdecken: Der Job endet mit `invalid_request`.
 
 Tests: `tests/test_studio_compose.py`.
+
+## Media Studio: Eigene Bilder übernehmen
+
+`POST /api/studio/import` macht aus einem eigenen Upload (`upload_id`) ein gewöhnliches Studio-Bild mit `generation_mode: "upload"`, etwa als Startbild für ein Video. `client_request_id` ist Pflicht, `hidden` freiwillig. Die Antwort ist sofort fertig, die Datei bleibt unverändert, Kosten entstehen nicht. PNG, JPEG und WebP bis 67 Megapixel. Fremde oder fehlende Uploads ergeben 404, alles andere 422. `image_import` in `GET /api/studio/image-ops` zeigt, dass es den Aufruf gibt. Code: `routes/studio/studio_import.py`. Tests: `tests/test_studio_import.py`.
 
 ## Media Studio: Angaben zu den Modellen
 
@@ -149,6 +154,17 @@ Tests: `tests/test_studio_clips.py`. Fünf davon brauchen ein installiertes ffmp
 - `operation: "music"` ist vorgesehen, aber noch nicht gebaut (`not_configured`).
 
 Tests: `tests/test_studio_audio.py`. Vier davon brauchen ein installiertes ffmpeg.
+
+## Media Studio: Musik
+
+`POST /api/studio/audio` mit `operation: "music"`, `model: "google-direct/lyria-4"` und `prompt` erzeugt ein Lied direkt bei Google. OpenRouter beschreibt für Musik nur einen Strom aus Rohdaten. Ein Lied kostet fest 0,10 $ und zählt zur gemeinsamen Monatsgrenze. Von Google abgelehnte Bestellungen kosten nichts.
+
+- Länge (etwa 45 s bis 5 min) und „Instrumental only, no vocals“ gehören in den `prompt`, eigene Felder gibt es dafür nicht.
+- Das MP3 bleibt, wie es kommt, samt Googles Kennzeichnung als KI-Musik.
+- `music_models` in `GET /api/studio/audio` ist leer, solange nichts bestellt werden kann. `available` sagt dort nur etwas über Stimmen.
+- Die Stimmenliste wird bei einem Verbindungsfehler ein zweites Mal geholt und als Datei aufgehoben, damit sie auch nach einem Neustart ohne Verbindung da ist.
+
+Tests: `tests/test_studio_music.py`.
 
 ## Media Studio: Referenzbilder
 
