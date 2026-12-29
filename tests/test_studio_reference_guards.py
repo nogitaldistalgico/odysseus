@@ -203,9 +203,10 @@ class _ListingClient:
         return SimpleNamespace(status_code=200, json=lambda: {"data": data})
 
 
-def test_listing_records_declared_limits_only(monkeypatch):
+def test_listing_records_declared_limits_only(monkeypatch, tmp_path):
     monkeypatch.setattr(sr.httpx, "AsyncClient", _ListingClient)
     monkeypatch.setattr(sr, "_studio_models_cache", None)
+    monkeypatch.setattr(sr, "_STUDIO_MODELS_COPY", str(tmp_path / "studio_models.json"))
     monkeypatch.setattr(sr, "_studio_models_cache_time", 0)
     monkeypatch.setattr(sr, "_declared_photo_ref_limits", {})
 

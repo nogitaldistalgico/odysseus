@@ -14,6 +14,7 @@ import os
 import tempfile
 import time
 import uuid
+import wave
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any, Dict, List, NamedTuple
@@ -79,6 +80,12 @@ async def _convert(data: bytes, target: str) -> float:
             logger.warning("Converting a recording failed: %s", log[-1000:])
             _remove(target)
             raise HTTPException(422, "This recording could not be converted.")
+    try:
+        # M4A counts a little silence that is not in the sound.
+        with wave.open(target) as w:
+            seconds = w.getnframes() / w.getframerate()
+    except (wave.Error, EOFError, ZeroDivisionError):
+        logger.warning("The length of a converted recording could not be read")
     return round(min(seconds, MAX_SECONDS), 2)
 
 

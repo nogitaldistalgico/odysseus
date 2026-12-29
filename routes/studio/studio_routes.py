@@ -14,9 +14,10 @@ from fastapi import APIRouter, Request, HTTPException, Query, UploadFile, File
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from core.atomic_io import atomic_write_json
 from core.database import SessionLocal, StudioMedia, StudioCharacter
 from src.auth_helpers import get_current_user, effective_user, require_api_token_scope
-from src.constants import STUDIO_MEDIA_DIR, STUDIO_CHARACTERS_DIR, STUDIO_THUMBNAIL_DIR, UPLOAD_DIR
+from src.constants import DATA_DIR, STUDIO_MEDIA_DIR, STUDIO_CHARACTERS_DIR, STUDIO_THUMBNAIL_DIR, UPLOAD_DIR
 from src.settings import load_settings, get_user_setting
 from src.upload_limits import STUDIO_UPLOAD_MAX_BYTES, read_upload_limited
 from src.upload_handler import is_valid_upload_id
@@ -394,7 +395,45 @@ async def _openrouter_studio_models():
         return await _fetch_studio_models()
 
 
+# The last good list of an earlier run: without it, one failed call after a
+# restart left clients with the stub below.
+_STUDIO_MODELS_COPY = os.path.join(DATA_DIR, "studio_models.json")
+_STUDIO_MODELS_RETRY_AFTER = 1.0  # seconds
+
+
+def _load_studio_models_copy() -> Optional[Dict[str, Any]]:
+    global _declared_photo_ref_limits
+    try:
+        with open(_STUDIO_MODELS_COPY, encoding="utf-8") as f:
+            copy = json.load(f)
+        models = {kind: copy[kind] for kind in ("photo", "video")}
+        limits = {str(k): int(v) for k, v in copy["photo_reference_limits"].items()}
+        if not all(isinstance(m["id"], str) for kind in models.values() for m in kind) or not all(models.values()):
+            return None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+    _declared_photo_ref_limits = limits
+    return models
+
+
+async def _get_studio_catalogues() -> list:
+    async def _all():
+        async with httpx.AsyncClient(timeout=15) as client:
+            return await asyncio.gather(
+                client.get("https://openrouter.ai/api/v1/models?output_modalities=image"),
+                client.get("https://openrouter.ai/api/v1/models?output_modalities=video"),
+                client.get("https://openrouter.ai/api/v1/videos/models"),
+                client.get("https://openrouter.ai/api/v1/images/models"),
+            )
+    try:
+        return await _all()
+    except httpx.TransportError:
+        await asyncio.sleep(_STUDIO_MODELS_RETRY_AFTER)
+        return await _all()
+
+
 _STUDIO_MODELS_FALLBACK = {
+    "fallback": True,  # not the catalogue: do not keep it, ask again
     "photo": [{"id": "google/gemini-3-pro-image", "name": "Google Nano Banana Pro (Gemini 3)",
                "supports_character_reference": True}],
     "video": [{"id": "google/veo-3.1", "name": "Google Veo 3.1",
@@ -406,173 +445,175 @@ async def _fetch_studio_models():
     global _studio_models_cache, _studio_models_cache_time, _studio_models_error_time
     global _declared_photo_ref_limits
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            img_resp, vid_resp, vid_constraints_resp, img_constraints_resp = await asyncio.gather(
-                client.get("https://openrouter.ai/api/v1/models?output_modalities=image"),
-                client.get("https://openrouter.ai/api/v1/models?output_modalities=video"),
-                client.get("https://openrouter.ai/api/v1/videos/models"),
-                client.get("https://openrouter.ai/api/v1/images/models"),
-            )
+        img_resp, vid_resp, vid_constraints_resp, img_constraints_resp = await _get_studio_catalogues()
+        
+        if img_resp.status_code != 200 or vid_resp.status_code != 200:
+            raise Exception(f"OpenRouter returned non-200 status: img={img_resp.status_code}, vid={vid_resp.status_code}")
+
+        # Parse Image Constraints
+        img_constraints_by_id: Dict[str, Any] = {}
+        if img_constraints_resp.status_code == 200:
+            for m in img_constraints_resp.json().get("data", []):
+                mid = m.get("id")
+                if mid:
+                    img_constraints_by_id[mid] = m.get("supported_parameters", {})
+
+        # ----------------------------------------------------------
+        # Photo models — parse exact capabilities
+        # ----------------------------------------------------------
+        photos = []
+        declared_limits: Dict[str, int] = {}
+        for m in img_resp.json().get("data", []):
+            mid = m["id"]
+            c = img_constraints_by_id.get(mid, {})
             
-            if img_resp.status_code != 200 or vid_resp.status_code != 200:
-                raise Exception(f"OpenRouter returned non-200 status: img={img_resp.status_code}, vid={vid_resp.status_code}")
-
-            # Parse Image Constraints
-            img_constraints_by_id: Dict[str, Any] = {}
-            if img_constraints_resp.status_code == 200:
-                for m in img_constraints_resp.json().get("data", []):
-                    mid = m.get("id")
-                    if mid:
-                        img_constraints_by_id[mid] = m.get("supported_parameters", {})
-
-            # ----------------------------------------------------------
-            # Photo models — parse exact capabilities
-            # ----------------------------------------------------------
-            photos = []
-            declared_limits: Dict[str, int] = {}
-            for m in img_resp.json().get("data", []):
-                mid = m["id"]
-                c = img_constraints_by_id.get(mid, {})
-                
-                # Default to fallback heuristic if exact constraints not found
-                arch = m.get("architecture", {})
-                input_mods = arch.get("input_modalities") or []
-                fallback_supports_image = "image" in input_mods
-                
-                # Check for input_references in supported_parameters
-                input_refs = c.get("input_references", {})
-                max_refs = input_refs.get("max")
-                if isinstance(max_refs, int):
-                    declared_limits[mid] = max_refs
-                
-                if max_refs is not None:
-                    supports_character = max_refs > 0
-                else:
-                    supports_character = fallback_supports_image
-                    max_refs = 1 if fallback_supports_image else 0
-                
-                entry = {
-                    "id": mid,
-                    "name": m.get("name", mid),
-                    "supports_character_reference": supports_character,
-                    "max_image_references": max_refs,
-                    "supports_seed": "seed" in c,
-                    "supported_parameters": c,
-                    "max_output_tokens": (m.get("top_provider") or {}).get("max_completion_tokens"),
-                    "pricing": m.get("pricing", {}),
-                }
-                photos.append(entry)
-
-            # ----------------------------------------------------------
-            # Video constraints from the dedicated /videos/models endpoint
-            # ----------------------------------------------------------
-            constraints_by_id: Dict[str, Any] = {}
-            if vid_constraints_resp.status_code == 200:
-                for m in vid_constraints_resp.json().get("data", []):
-                    mid = m.get("id")
-                    if mid:
-                        constraints_by_id[mid] = video_constraints(m)
-
-            # ----------------------------------------------------------
-            # Video models
-            # ----------------------------------------------------------
-            videos = []
-            for m in vid_resp.json().get("data", []):
-                arch = m.get("architecture", {})
-                input_mods = arch.get("input_modalities") or []
-                
-                entry: Dict[str, Any] = {
-                    "id": m["id"],
-                    "name": m.get("name", m["id"]),
-                }
-                # Merge constraints if available
-                c = constraints_by_id.get(m["id"], {})
-                entry["supported_resolutions"] = c.get("supported_resolutions", [])
-                entry["supported_aspect_ratios"] = c.get("supported_aspect_ratios", [])
-                entry["supported_sizes"] = c.get("supported_sizes", [])
-                entry["supported_durations"] = c.get("supported_durations", [])
-                
-                if "supported_frame_images" in c:
-                    entry["supported_frame_images"] = c["supported_frame_images"]
-                    
-                entry["supports_audio"] = c.get("generate_audio")
-                entry["supports_seed"] = c.get("seed")
-                entry["supports_voice_references"] = m["id"] in VOICE_MODELS
-                
-                entry["supports_continuation"] = supports_real_continuation(c)
-                entry["supports_video_editing"] = supports_video_editing(c)
-                entry["supported_tasks"] = c.get("supported_tasks")
-                entry["pricing"] = c.get("pricing_skus", {})
-                
-                # ------------------------------------------------------
-                # Capability flags are TRI-STATE: True / False / None.
-                # None means "OpenRouter tells us nothing", which is not the
-                # same as "unsupported" — a client must not filter a model out
-                # on None. Two separate capabilities live here and used to be
-                # conflated:
-                #
-                #   supports_frame_images     — first/last frame conditioning
-                #   supports_character_reference — the character library
-                #
-                # gating a reference-image UI on the character flag hid frame
-                # conditioning on models that support it.
-                # ------------------------------------------------------
-                frame_images = c.get("supported_frame_images")
-                entry["supports_frame_images"] = (
-                    None if frame_images is None else bool(frame_images)
-                )
-
-                supported_params = c.get("supported_parameters") or []
-                if isinstance(supported_params, dict):
-                    supported_params = list(supported_params.keys())
-                param_names = {str(x).lower() for x in supported_params}
-                allowed_passthrough = {
-                    str(x).lower() for x in (c.get("allowed_passthrough_parameters") or [])
-                }
-                ref_params = {"input_references", "reference_images", "references", "images"}
-
-                supports_refs: Optional[bool] = None
-                max_refs: Optional[int] = None
-
-                raw_refs = c.get("input_references")
-                if isinstance(raw_refs, dict) and raw_refs.get("max") is not None:
-                    max_refs = int(raw_refs["max"])
-                    supports_refs = max_refs > 0
-                elif ref_params & (param_names | allowed_passthrough):
-                    supports_refs = True
-                elif (published := takes_reference_images(c)) is not None:
-                    supports_refs = published
-                else:
-                    # The catalogue names images only as first or last frames,
-                    # also for models that take references. The description
-                    # is all there is then. A hit
-                    # is meaningful; a miss is NOT evidence of absence, so it
-                    # stays None rather than becoming a false negative — with
-                    # `False` most of the catalogue would be wrongly excluded.
-                    desc = str(c.get("description", "")).lower()
-                    if any(kw in desc for kw in [
-                        "reference-to-video", "reference-based", "reference images",
-                        "reference-conditioned", "character consistency",
-                    ]):
-                        supports_refs = True
-
-                entry["supports_character_reference"] = supports_refs
-                # Only a number we actually know; not derived from the flag.
-                entry["max_image_references"] = max_refs
-                
-                videos.append(entry)
-                
-            _declared_photo_ref_limits = declared_limits
-            _studio_models_cache = {
-                "photo": photos,
-                "video": videos
+            # Default to fallback heuristic if exact constraints not found
+            arch = m.get("architecture", {})
+            input_mods = arch.get("input_modalities") or []
+            fallback_supports_image = "image" in input_mods
+            
+            # Check for input_references in supported_parameters
+            input_refs = c.get("input_references", {})
+            max_refs = input_refs.get("max")
+            if isinstance(max_refs, int):
+                declared_limits[mid] = max_refs
+            
+            if max_refs is not None:
+                supports_character = max_refs > 0
+            else:
+                supports_character = fallback_supports_image
+                max_refs = 1 if fallback_supports_image else 0
+            
+            entry = {
+                "id": mid,
+                "name": m.get("name", mid),
+                "supports_character_reference": supports_character,
+                "max_image_references": max_refs,
+                "supports_seed": "seed" in c,
+                "supported_parameters": c,
+                "max_output_tokens": (m.get("top_provider") or {}).get("max_completion_tokens"),
+                "pricing": m.get("pricing", {}),
             }
-            _studio_models_cache_time = time.time()
-            return _studio_models_cache
+            photos.append(entry)
+
+        # ----------------------------------------------------------
+        # Video constraints from the dedicated /videos/models endpoint
+        # ----------------------------------------------------------
+        constraints_by_id: Dict[str, Any] = {}
+        if vid_constraints_resp.status_code == 200:
+            for m in vid_constraints_resp.json().get("data", []):
+                mid = m.get("id")
+                if mid:
+                    constraints_by_id[mid] = video_constraints(m)
+
+        # ----------------------------------------------------------
+        # Video models
+        # ----------------------------------------------------------
+        videos = []
+        for m in vid_resp.json().get("data", []):
+            arch = m.get("architecture", {})
+            input_mods = arch.get("input_modalities") or []
+            
+            entry: Dict[str, Any] = {
+                "id": m["id"],
+                "name": m.get("name", m["id"]),
+            }
+            # Merge constraints if available
+            c = constraints_by_id.get(m["id"], {})
+            entry["supported_resolutions"] = c.get("supported_resolutions", [])
+            entry["supported_aspect_ratios"] = c.get("supported_aspect_ratios", [])
+            entry["supported_sizes"] = c.get("supported_sizes", [])
+            entry["supported_durations"] = c.get("supported_durations", [])
+            
+            if "supported_frame_images" in c:
+                entry["supported_frame_images"] = c["supported_frame_images"]
+                
+            entry["supports_audio"] = c.get("generate_audio")
+            entry["supports_seed"] = c.get("seed")
+            entry["supports_voice_references"] = m["id"] in VOICE_MODELS
+            
+            entry["supports_continuation"] = supports_real_continuation(c)
+            entry["supports_video_editing"] = supports_video_editing(c)
+            entry["supported_tasks"] = c.get("supported_tasks")
+            entry["pricing"] = c.get("pricing_skus", {})
+            
+            # ------------------------------------------------------
+            # Capability flags are TRI-STATE: True / False / None.
+            # None means "OpenRouter tells us nothing", which is not the
+            # same as "unsupported" — a client must not filter a model out
+            # on None. Two separate capabilities live here and used to be
+            # conflated:
+            #
+            #   supports_frame_images     — first/last frame conditioning
+            #   supports_character_reference — the character library
+            #
+            # gating a reference-image UI on the character flag hid frame
+            # conditioning on models that support it.
+            # ------------------------------------------------------
+            frame_images = c.get("supported_frame_images")
+            entry["supports_frame_images"] = (
+                None if frame_images is None else bool(frame_images)
+            )
+
+            supported_params = c.get("supported_parameters") or []
+            if isinstance(supported_params, dict):
+                supported_params = list(supported_params.keys())
+            param_names = {str(x).lower() for x in supported_params}
+            allowed_passthrough = {
+                str(x).lower() for x in (c.get("allowed_passthrough_parameters") or [])
+            }
+            ref_params = {"input_references", "reference_images", "references", "images"}
+
+            supports_refs: Optional[bool] = None
+            max_refs: Optional[int] = None
+
+            raw_refs = c.get("input_references")
+            if isinstance(raw_refs, dict) and raw_refs.get("max") is not None:
+                max_refs = int(raw_refs["max"])
+                supports_refs = max_refs > 0
+            elif ref_params & (param_names | allowed_passthrough):
+                supports_refs = True
+            elif (published := takes_reference_images(c)) is not None:
+                supports_refs = published
+            else:
+                # The catalogue names images only as first or last frames,
+                # also for models that take references. The description
+                # is all there is then. A hit
+                # is meaningful; a miss is NOT evidence of absence, so it
+                # stays None rather than becoming a false negative — with
+                # `False` most of the catalogue would be wrongly excluded.
+                desc = str(c.get("description", "")).lower()
+                if any(kw in desc for kw in [
+                    "reference-to-video", "reference-based", "reference images",
+                    "reference-conditioned", "character consistency",
+                ]):
+                    supports_refs = True
+
+            entry["supports_character_reference"] = supports_refs
+            # Only a number we actually know; not derived from the flag.
+            entry["max_image_references"] = max_refs
+            
+            videos.append(entry)
+            
+        _declared_photo_ref_limits = declared_limits
+        _studio_models_cache = {
+            "photo": photos,
+            "video": videos
+        }
+        _studio_models_cache_time = time.time()
+        if photos and videos:
+            try:
+                await asyncio.to_thread(atomic_write_json, _STUDIO_MODELS_COPY, {
+                    **_studio_models_cache, "photo_reference_limits": declared_limits})
+            except Exception as e:
+                logger.warning("The studio models could not be kept: %s", e)
+        return _studio_models_cache
     except Exception as e:
         logger.error(f"Failed to fetch studio models from OpenRouter: {e}")
         _studio_models_error_time = time.time()
         # Serve the last good list when we have one; otherwise a minimal stub.
+        if _studio_models_cache is None:
+            _studio_models_cache = await asyncio.to_thread(_load_studio_models_copy)
         return _studio_models_cache or _STUDIO_MODELS_FALLBACK
 
 

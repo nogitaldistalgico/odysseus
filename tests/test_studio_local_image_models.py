@@ -169,7 +169,7 @@ def test_models_prepends_visible_local_image_models_without_caching(db_session, 
     assert len(_CapsClient.calls) == 2  # catalogues briefly cached
 
 
-def test_models_lists_local_models_when_openrouter_is_down(db_session, monkeypatch):
+def test_models_lists_local_models_when_openrouter_is_down(db_session, monkeypatch, tmp_path):
     class _DownClient:
         def __init__(self, *args, **kwargs):
             pass
@@ -185,6 +185,7 @@ def test_models_lists_local_models_when_openrouter_is_down(db_session, monkeypat
 
     monkeypatch.setattr(httpx, "AsyncClient", _DownClient)
     monkeypatch.setattr(sr, "_studio_models_cache", None)
+    monkeypatch.setattr(sr, "_STUDIO_MODELS_COPY", str(tmp_path / "studio_models.json"))
     monkeypatch.setattr(sr, "_studio_models_error_time", 0.0)
 
     result = asyncio.run(sr.get_studio_models(_request()))

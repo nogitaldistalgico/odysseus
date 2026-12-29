@@ -142,6 +142,19 @@ async def test_a_recording_of_fifteen_seconds_may_be_a_little_longer(voices):
     assert (await sv.put_voice("char_a", _request(), _file()))["voice_seconds"] == 15.0
 
 
+async def test_the_length_is_that_of_the_converted_sound(voices, monkeypatch):
+    async def run(command, timeout=None):
+        with wave.open(command[-1], "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(44100)
+            w.writeframes(bytes(2 * 44100 * 5))
+        return 0, ""
+    monkeypatch.setattr(ff, "_run_ffmpeg", run)
+    voices.seconds = 5.11
+    assert (await sv.put_voice("char_a", _request(), _file()))["voice_seconds"] == 5.0
+
+
 def test_the_switch_leaves_the_recording(voices):
     assert sv.patch_character("char_a", sv.CharacterPatch(voice_enabled=False), _request())["voice_enabled"] is False
     assert _character("char_a")["has_voice"] is True
