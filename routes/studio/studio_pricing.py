@@ -234,7 +234,7 @@ def video_cost_ceiling(
 
     has_video = "input_video" in payload or any(
         r.get("type") == "video_url" for r in payload.get("input_references") or [])
-    references = [r for r in payload.get("input_references") or [] if r.get("type") != "video_url"]
+    references = [r for r in payload.get("input_references") or [] if r.get("type") not in ("video_url", "audio_url")]
     images = len(references) + len(payload.get("frame_images") or [])
     resolution = str(payload.get("resolution") or "").strip().lower() or None
     if resolution is None and default_resolution and not payload.get("task"):

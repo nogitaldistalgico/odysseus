@@ -101,6 +101,7 @@ def _media_to_dict(media: StudioMedia) -> Dict[str, Any]:
         "outputs": _json_list(media.outputs),
         # Google wants its suggestions and the sources shown with the picture.
         "search": _json_dict(media.grounding),
+        "voice_character_ids": _json_list(media.voice_character_ids),
         "created_at": media.created_at.isoformat() if media.created_at else None,
         "updated_at": media.updated_at.isoformat() if media.updated_at else None,
     }

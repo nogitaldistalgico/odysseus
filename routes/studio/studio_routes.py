@@ -112,6 +112,8 @@ class VideoGenRequest(PaidRequest):
     size: Optional[str] = None
     generate_audio: Optional[bool] = None
     upload_method: str = "s3"
+    # The recordings of the characters go along as their voices (studio_voices).
+    use_character_voices: bool = False
 
 class VideoExtendRequest(PaidRequest):
     source_video_id: str
@@ -319,6 +321,10 @@ async def _get_preprocessed_s3_url(file_id: str, model_constraints: dict, expira
         os.remove(tmp_path)
     return url
 
+# Take a recording as the voice of somebody in the video. The catalogue only
+# says "audio", which for avatar models means the sound to speak to.
+VOICE_MODELS = {"alibaba/wan-3.0", "alibaba/wan-3.0-prime"}
+
 _studio_models_cache = None
 _studio_models_cache_time = 0
 CACHE_TTL = 3600  # 1 hour
@@ -490,6 +496,7 @@ async def _fetch_studio_models():
                     
                 entry["supports_audio"] = c.get("generate_audio")
                 entry["supports_seed"] = c.get("seed")
+                entry["supports_voice_references"] = m["id"] in VOICE_MODELS
                 
                 entry["supports_continuation"] = supports_real_continuation(c)
                 entry["supports_video_editing"] = supports_video_editing(c)
@@ -1760,6 +1767,8 @@ async def _generate_video(user, req: VideoGenRequest):
         if not target_model:
             raise HTTPException(400, "No video model specified. Set a default in Settings -> Studio or pass a model.")
 
+        from routes.studio import studio_voices as voices
+        speakers = voices.speakers(db, req, target_model, user) if req.use_character_voices else []
         local = is_local_model_id(target_model)
         if local:
             # A local endpoint (model id "local/<endpoint_id>/<model>") takes
@@ -1900,6 +1909,8 @@ async def _generate_video(user, req: VideoGenRequest):
             payload["aspect_ratio"] = req.aspect_ratio
         if req.generate_audio is not None and constraints.get("generate_audio"):
             payload["generate_audio"] = req.generate_audio
+        elif speakers and constraints.get("generate_audio"):
+            payload["generate_audio"] = True
 
         # Validate / correct resolution, aspect_ratio, duration against
         # what the target model actually supports.
@@ -1909,7 +1920,11 @@ async def _generate_video(user, req: VideoGenRequest):
         else:
             await _approve_video_cost(payload, constraints)
 
-        async with httpx.AsyncClient(timeout=180, follow_redirects=not local) as client:
+        # Last of all, so nothing that is refused has sent a recording away.
+        async with voices.uploaded(speakers) as sounds, \
+                httpx.AsyncClient(timeout=180, follow_redirects=not local) as client:
+            if speakers:
+                payload["input_references"] = [*(payload.get("input_references") or []), *sounds.references]
             # OpenRouter typically returns job/polling info with 202 Accepted
             resp = await submit(
                 client, submit_url, payload=payload, headers=headers, ok=(200, 202),
@@ -1957,9 +1972,16 @@ async def _generate_video(user, req: VideoGenRequest):
                 new_media.file_size = os.path.getsize(filepath)
 
             _list_sources(new_media, _photo_source_ids(db, req, user))
+            if speakers:
+                new_media.voice_character_ids = json.dumps([s.character_id for s in speakers])
+                if polling_url:
+                    new_media.voice_uploads = json.dumps(sounds.names)
             stamp(new_media)
             db.add(new_media)
             db.commit()
+            # The provider fetches them while it works; finalize_video_job
+            # deletes them then.
+            sounds.keep = bool(polling_url)
 
             if new_media.job_status == "completed":
                 thumb = await _generate_thumbnail(new_media)
@@ -2067,6 +2089,16 @@ async def _generate_thumbnail(media: StudioMedia) -> Optional[str]:
 
 
 async def finalize_video_job(media_id: str) -> bool:
+    """Poll one pending video job, see _finalize_video_job. When it is over,
+    also if it failed, the recordings sent along are deleted."""
+    done = await _finalize_video_job(media_id)
+    if done:
+        from routes.studio import studio_voices as voices
+        await voices.forget(media_id)
+    return done
+
+
+async def _finalize_video_job(media_id: str) -> bool:
     """Poll one pending video job and, when it is done, persist the result.
 
     Returns True when the job reached a terminal state (completed or failed).
@@ -2254,6 +2286,8 @@ async def finalize_pending_video_jobs(max_age_hours: int = 48) -> int:
     db = SessionLocal()
     try:
         fail_orphaned_photo_jobs(db)
+        from routes.studio import studio_voices as voices
+        await voices.sweep()
         cutoff = datetime.utcnow() - timedelta(hours=max_age_hours)
         rows = (
             db.query(StudioMedia.id)
@@ -2829,6 +2863,18 @@ async def _upload_converted(model: str, source_path: str, object_name: str) -> s
 class CreateCharacterRequest(BaseModel):
     name: str
 
+
+def character_to_dict(c: StudioCharacter) -> Dict[str, Any]:
+    return {
+        "id": c.id,
+        "name": c.name,
+        "images": json.loads(c.images_json) if c.images_json else [],
+        "has_voice": bool(c.voice_file),
+        "voice_enabled": bool(c.voice_file and c.voice_enabled),
+        "voice_seconds": c.voice_seconds if c.voice_file else None,
+    }
+
+
 @router.post("/api/studio/characters")
 async def create_character(req: CreateCharacterRequest, request: Request):
     user_id = require_studio_privilege(request)
@@ -2848,11 +2894,7 @@ async def create_character(req: CreateCharacterRequest, request: Request):
         db.add(new_char)
         db.commit()
         db.refresh(new_char)
-        return {
-            "id": new_char.id,
-            "name": new_char.name,
-            "images": []
-        }
+        return character_to_dict(new_char)
     finally:
         db.close()
 
@@ -2862,16 +2904,7 @@ def get_characters(request: Request):
     db = SessionLocal()
     try:
         chars = db.query(StudioCharacter).filter(StudioCharacter.owner_id == user_id).all()
-        result = []
-        for c in chars:
-            import json
-            images = json.loads(c.images_json) if c.images_json else []
-            result.append({
-                "id": c.id,
-                "name": c.name,
-                "images": images
-            })
-        return result
+        return [character_to_dict(c) for c in chars]
     finally:
         db.close()
 
@@ -3075,3 +3108,4 @@ import routes.studio.studio_clips  # noqa: E402,F401
 import routes.studio.studio_image_ops  # noqa: E402,F401
 import routes.studio.studio_compose  # noqa: E402,F401
 import routes.studio.studio_import  # noqa: E402,F401
+import routes.studio.studio_voices  # noqa: E402,F401

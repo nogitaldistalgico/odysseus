@@ -605,6 +605,8 @@ class StudioMedia(TimestampMixin, Base):
     outputs            = Column(Text, nullable=True)     # JSON list on the parent
     hidden             = Column(Boolean, nullable=True)  # a step on the way: kept, but not listed
     grounding          = Column(Text, nullable=True)     # JSON: what a web search for this picture found
+    voice_character_ids = Column(Text, nullable=True)    # JSON: characters whose recording went along
+    voice_uploads      = Column(Text, nullable=True)     # JSON: its copies in the storage, until deleted
 
     __table_args__ = (
         Index('ix_studio_media_active', 'is_active', 'created_at'),
@@ -647,6 +649,11 @@ class StudioCharacter(TimestampMixin, Base):
     owner_id    = Column(String, nullable=False, index=True)
     name        = Column(String, nullable=False)
     images_json = Column(String, nullable=False, default="[]") # JSON array of image filenames
+    # A short recording some video models take as the voice (fork,
+    # routes/studio/studio_voices.py).
+    voice_file    = Column(String, nullable=True)
+    voice_seconds = Column(Float, nullable=True)
+    voice_enabled = Column(Boolean, nullable=True)
 
     __table_args__ = (
         Index('ix_studio_characters_owner', 'owner_id'),
@@ -3186,9 +3193,15 @@ def _migrate_add_studio_media_columns():
             ("outputs", "TEXT"),
             ("hidden", "BOOLEAN"),
             ("grounding", "TEXT"),
+            ("voice_character_ids", "TEXT"),
+            ("voice_uploads", "TEXT"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE studio_media ADD COLUMN {name} {ddl}")
+        characters = [row[1] for row in conn.execute("PRAGMA table_info(studio_characters)").fetchall()]
+        for name, ddl in (("voice_file", "VARCHAR"), ("voice_seconds", "FLOAT"), ("voice_enabled", "BOOLEAN")):
+            if characters and name not in characters:
+                conn.execute(f"ALTER TABLE studio_characters ADD COLUMN {name} {ddl}")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS ix_studio_media_owner_active_created "
             "ON studio_media(owner, is_active, created_at)"
