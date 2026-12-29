@@ -370,6 +370,13 @@ async def get_studio_models(request: Request):
         photos, videos = await local_studio_models(targets)
     except Exception:
         logger.exception("Failed to list local image endpoints for the studio")
+    try:
+        from routes.studio import studio_upscale
+        upscale = await studio_upscale.feature()
+        if upscale:
+            models = {**models, "video_upscale": upscale}
+    except Exception:
+        logger.exception("Failed to check video upscaling")
     if not photos and not videos:
         return models
     # A new dict: the cached OpenRouter list must stay free of local entries.
@@ -663,7 +670,7 @@ async def get_model_constraints_endpoint(request: Request, model_id: str):
     }
 
 class CostEstimateRequest(BaseModel):
-    model: str
+    model: str = ""  # required, except for upscale_video
     duration: Optional[float] = None
     resolution: Optional[str] = None
     aspect_ratio: Optional[str] = None
@@ -676,8 +683,8 @@ class CostEstimateRequest(BaseModel):
     # One of image-ops; resolution is then the size of the result.
     object_count: Optional[int] = Field(default=None, ge=1, le=6)  # cutout by object_names or mask_id
     operation: Optional[Literal["inpaint", "upscale", "cutout", "layers", "vectorize", "generate", "edit_video",
-                                "extend_video", "speech", "music"]] = None
-    source_video_id: Optional[str] = None  # edit_video, extend_video: its length counts
+                                "extend_video", "upscale_video", "speech", "music"]] = None
+    source_video_id: Optional[str] = None  # edit_video, extend_video, upscale_video
     layer_count: Optional[int] = Field(default=None, ge=3, le=6)  # left open, 6 count
     prompt: str = ""  # speech: the text
 
@@ -692,6 +699,13 @@ async def estimate_cost(request: Request, req: CostEstimateRequest):
     rather than a guessed figure.
     """
     user = require_studio_privilege(request)
+    if req.operation == "upscale_video":
+        from routes.studio import studio_upscale
+        if not req.source_video_id:
+            raise HTTPException(422, "source_video_id is required to price this")
+        return await studio_upscale.estimate(user, req.source_video_id, req.resolution)
+    if not req.model:
+        raise HTTPException(422, "model is required")
     if req.operation in ("edit_video", "extend_video"):
         return await _estimate_source_video(user, req)
     return await _estimate(req)
@@ -2267,6 +2281,12 @@ async def _finalize_video_job(media_id: str) -> bool:
                 with open(filepath, "wb") as f:
                     f.write(vid_resp.content)
 
+            if m.generation_mode == "upscale":
+                from routes.studio import studio_upscale
+                origin = db.query(StudioMedia).filter(StudioMedia.id == m.source_media_id).first()
+                m.error = await studio_upscale.finish(
+                    filepath, os.path.join(STUDIO_MEDIA_DIR, origin.filename) if origin else None)
+
             # Deferred concatenation for extend jobs.
             if m.source_media_id and str(m.source_media_id).endswith(":concat"):
                 real_source_id = str(m.source_media_id).split(":")[0]
@@ -3151,3 +3171,4 @@ import routes.studio.studio_image_ops  # noqa: E402,F401
 import routes.studio.studio_compose  # noqa: E402,F401
 import routes.studio.studio_import  # noqa: E402,F401
 import routes.studio.studio_voices  # noqa: E402,F401
+import routes.studio.studio_upscale  # noqa: E402,F401

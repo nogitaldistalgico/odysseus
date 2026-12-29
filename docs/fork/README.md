@@ -146,6 +146,18 @@ Fest im Code steht nur, was der Katalog nicht hergibt: die Regeln in `_PROSE` (`
 
 Tests: `tests/test_studio_video_edit.py`.
 
+## Media Studio: Videos hochrechnen
+
+`POST /api/studio/upscale-video` rechnet ein eigenes Video (auch einen geschnittenen Film) mit `black-forest-labs/flux-video-upscale` über OpenRouter auf 1080p hoch (kurze Seite). Felder: `source_video_id`, `resolution` (bisher nur `"1080p"`), dazu `client_request_id`, `max_cost_usd`, `hidden`. Weg und Abfrage wie bei `edit-video`. Code: `routes/studio/studio_upscale.py`.
+
+- Mit 422 und ohne Kosten abgelehnt: Vorlage schon so groß, mehr als 3-fach, länger als `max_seconds` (300, solange OpenRouter keine Grenze nennt), nicht lesbar.
+- Kommt das Ergebnis ohne Ton, legt das Studio den Ton der Vorlage darunter. Was die Fotos-App nicht nimmt, wird umgewandelt. Scheitert etwas davon, bleibt das bezahlte Video erhalten und `error` nennt es.
+- Preis vorab: `estimate-cost` mit `operation: "upscale_video"`, `source_video_id` (Bildpunkte des Ergebnisses mal Sekunden mal Katalogpreis).
+- `video_upscale` in `/api/studio/models` sagt, dass der Server es kann. Nötig sind ffmpeg, OpenRouter-Schlüssel und der S3-Speicher.
+- Die Doku von OpenRouter (gelesen am 29.12.2026) nennt weder Höchstlänge noch Ton oder Format des Ergebnisses. Mit echten Aufträgen ist nichts davon geprüft.
+
+Tests: `tests/test_studio_upscale.py`.
+
 ## Media Studio: Clips verbinden und Einzelbilder
 
 Beides läuft mit ffmpeg auf dem Server und kostet nichts. Code: `routes/studio/studio_clips.py`.

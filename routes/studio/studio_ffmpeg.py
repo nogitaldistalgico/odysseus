@@ -62,7 +62,10 @@ async def get_video_info(video_path: str) -> dict:
         streams = data.get("streams", [])
         video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
         
-        info["has_audio"] = any(st.get("codec_type") == "audio" for st in streams)
+        sound = next((s for s in streams if s.get("codec_type") == "audio"), None)
+        info["has_audio"] = sound is not None
+        if sound and sound.get("codec_name"):
+            info["audio_codec"] = sound["codec_name"]
 
         if video_stream:
             if "width" in video_stream:
@@ -83,6 +86,9 @@ async def get_video_info(video_path: str) -> dict:
                 info["video_duration"] = float(video_stream["duration"])
             if "codec_name" in video_stream:
                 info["codec"] = video_stream["codec_name"]
+            for key, name in (("level", "level"), ("pix_fmt", "pix_fmt"), ("codec_tag", "codec_tag_string")):
+                if name in video_stream:
+                    info[key] = video_stream[name]
             
             # FPS could be in r_frame_rate e.g. "30/1"
             fps_str = video_stream.get("r_frame_rate", "0/0")
