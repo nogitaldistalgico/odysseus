@@ -4,7 +4,7 @@ A client that loses the connection cannot tell whether its generation was
 accepted, and asking again used to pay twice. With ``client_request_id`` the
 order is stored before anything is sent to a provider, runs independently of
 the client's connection, and every repeat of the id returns that same order.
-The server itself never sends an order twice.
+The server itself never sends an order twice; it only tries again to connect.
 
 Requests without the new fields do not pass through here at all.
 
@@ -19,6 +19,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import time
 from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 import httpx
@@ -155,6 +156,39 @@ def _provider_code(status: int) -> str:
     }.get(status, "provider_error")
 
 
+# Between attempts to reach a provider. Only for connections that never came
+# about: then nothing was sent, and trying again cannot be paid for twice.
+CONNECT_RETRIES = (1.0, 3.0)
+_CONNECT_PATIENCE = 20.0  # no further attempt after this many seconds
+
+
+def _reasons(error: Optional[BaseException]) -> str:
+    """What the system said for each address. The message itself is only
+    "All connection attempts failed"."""
+    if isinstance(error, BaseExceptionGroup):
+        return "; ".join(_reasons(e) for e in error.exceptions)
+    deeper = error and (error.__cause__ or error.__context__)
+    return _reasons(deeper) if deeper else repr(error)
+
+
+async def _post_once(client, url: str, payload: dict, headers: dict, source: str):
+    """POST, and again only while the provider could not be reached at all."""
+    started = time.monotonic()
+    for wait in (*CONNECT_RETRIES, None):
+        try:
+            return await client.post(url, json=payload, headers=headers)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            logger.warning("%s could not be reached: %s", source, _reasons(e))
+            try:
+                # After a redirect the order had already arrived somewhere.
+                redirected = str(e.request.url) != url
+            except RuntimeError:
+                redirected = False
+            if wait is None or redirected or time.monotonic() - started > _CONNECT_PATIENCE:
+                raise
+        await asyncio.sleep(wait)
+
+
 async def submit(client, url: str, *, payload: dict, headers: dict, source: str,
                  ok: tuple = (200,), error_status: int = 500, max_text: Optional[int] = None,
                  classify: Optional[Callable[[int, Any], str]] = None):
@@ -163,7 +197,7 @@ async def submit(client, url: str, *, payload: dict, headers: dict, source: str,
     if order is not None:
         order.sent = True
     try:
-        resp = await client.post(url, json=payload, headers=headers)
+        resp = await _post_once(client, url, payload, headers, source)
     except httpx.HTTPError as e:
         if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
             code = "provider_unavailable"  # it never got through

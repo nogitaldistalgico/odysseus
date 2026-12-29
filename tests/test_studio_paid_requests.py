@@ -199,7 +199,6 @@ async def test_only_what_the_client_sent_is_compared(studio):
     ((500, "oops"), "provider_error", "unknown", False),
     ((502, "invalid model response"), "provider_error", "unknown", False),
     ((200, {"data": [{}]}), "provider_error", "unknown", False),
-    (httpx.ConnectError("refused"), "provider_unavailable", "rejected", True),
     (httpx.ReadTimeout("late"), "timeout", "unknown", False),
     (httpx.RemoteProtocolError("cut"), "provider_error", "unknown", False),
 ])
@@ -210,6 +209,49 @@ async def test_failures_are_classified_and_never_resent(studio, answer, code, ou
     assert failed.status_code == again.status_code >= 400
     for body in (_body(failed), _body(again), await sr.get_studio_request(_request(), RID)):
         assert (body["error_code"], body["outcome"], body["retryable"]) == (code, outcome, retryable)
+    assert len(studio.provider.posts) == 1
+
+
+def _unreachable(url=None):
+    """As anyio reports it: the reasons are only in what caused it."""
+    error = httpx.ConnectError(
+        "All connection attempts failed", request=httpx.Request("POST", url) if url else None)
+    error.__cause__ = OSError("All connection attempts failed")
+    error.__cause__.__cause__ = ExceptionGroup("multiple connection attempts failed", [
+        OSError(101, "Network is unreachable"), ConnectionRefusedError(111, "Connection refused")])
+    return error
+
+
+async def test_a_connection_that_never_came_about_is_tried_again(studio, monkeypatch, caplog):
+    monkeypatch.setattr(rq, "CONNECT_RETRIES", (0, 0))
+    good, failures = studio.provider.answer, [_unreachable(), httpx.ConnectTimeout("late")]
+    post = httpx.AsyncClient.post
+
+    async def flaky(self, *args, **kwargs):
+        studio.provider.answer = failures.pop(0) if failures else good
+        return await post(self, *args, **kwargs)
+    monkeypatch.setattr(httpx.AsyncClient, "post", flaky)
+    assert _body(await _order(client_request_id=RID))["outcome"] == "ok"
+    assert len(studio.provider.posts) == 3
+    assert "Network is unreachable" in caplog.text and "Connection refused" in caplog.text
+
+
+async def test_a_provider_out_of_reach_is_given_up(studio, monkeypatch):
+    monkeypatch.setattr(rq, "CONNECT_RETRIES", (0, 0))
+    studio.provider.answer = _unreachable()
+    for _ in range(2):  # the second is the same order
+        body = _body(await _order(client_request_id=RID))
+        assert (body["error_code"], body["outcome"], body["retryable"]) == ("provider_unavailable", "rejected", True)
+    assert len(studio.provider.posts) == 3
+
+
+@pytest.mark.parametrize("why", ["redirected", "slow"])
+async def test_no_second_attempt_when_in_doubt(studio, monkeypatch, why):
+    monkeypatch.setattr(rq, "CONNECT_RETRIES", (0, 0))
+    if why == "slow":
+        monkeypatch.setattr(rq, "_CONNECT_PATIENCE", -1.0)
+    studio.provider.answer = _unreachable("https://elsewhere.example/" if why == "redirected" else None)
+    await _order(client_request_id=RID)
     assert len(studio.provider.posts) == 1
 
 
