@@ -1,4 +1,5 @@
 import os
+import shutil
 import asyncio
 import uuid
 import time
@@ -2146,11 +2147,13 @@ async def _generate_thumbnail(media: StudioMedia) -> Optional[str]:
 
 async def finalize_video_job(media_id: str) -> bool:
     """Poll one pending video job, see _finalize_video_job. When it is over,
-    also if it failed, the recordings sent along are deleted."""
+    also if it failed, the copies in the storage are deleted: recordings sent
+    along and the source video."""
     done = await _finalize_video_job(media_id)
     if done:
-        from routes.studio import studio_voices as voices
+        from routes.studio import studio_exports as exports, studio_voices as voices
         await voices.forget(media_id)
+        await exports.forget(media_id)
     return done
 
 
@@ -2202,84 +2205,104 @@ async def _finalize_video_job(media_id: str) -> bool:
                 headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
             async with httpx.AsyncClient(timeout=300, follow_redirects=not local) as client:
-                resp = await client.get(poll_url, headers=headers)
-                if local and (resp.status_code in (401, 403, 404) or 300 <= resp.status_code < 400):
-                    # Not transient for a local server: the job is gone, or
-                    # the endpoint (or its key) changed. Retrying would leave
-                    # the job pending for the finaliser's whole 48 h.
-                    m.job_status = "failed"
-                    m.error_code = failed_code
-                    m.error = (
-                        "The local server no longer knows this job (was it restarted?)."
-                        if resp.status_code == 404
-                        else f"The local server refused the status request ({resp.status_code}); check the endpoint and its API key."
-                    )
-                    db.commit()
-                    return True
-                if resp.status_code not in (200, 202):
-                    # Transient upstream trouble: leave the job pending so the
-                    # next tick retries rather than burning the generation.
-                    logger.warning(
-                        "Polling %s failed: %s %s", media_id, resp.status_code, resp.text[:300]
-                    )
-                    return False
-
-                data = resp.json()
-                status = data.get("status")
-                position = data.get("queue_position")
-                if isinstance(position, int) and not isinstance(position, bool):
-                    _job_queue_positions[media_id] = position
-
-                if status in ("failed", "cancelled", "canceled", "expired"):
-                    m.job_status = "failed"
-                    m.error_code = failed_code
-                    m.error = str(
-                        data.get("error") or data.get("message") or "The provider reported a failure."
-                    )[:2000]
-                    db.commit()
-                    return True
-
-                if status != "completed":
-                    return False
-
-                url_data = None
-                if "unsigned_urls" in data and data["unsigned_urls"]:
-                    url_data = data["unsigned_urls"][0]
-                elif (
-                    "data" in data and isinstance(data["data"], list)
-                    and len(data["data"]) > 0 and "url" in data["data"][0]
-                ):
-                    url_data = data["data"][0]["url"]
-
-                if not url_data:
-                    m.job_status = "failed"
-                    m.error_code = failed_code
-                    m.error = "The provider reported success but returned no video URL."
-                    db.commit()
-                    return True
-
                 filepath = os.path.join(STUDIO_MEDIA_DIR, m.filename)
-                if local:
-                    url_data = _vetted_local_url(poll_url, url_data)
+                # The video as the provider delivered it, complete. It stays until
+                # the job is over, so work cut off by a restart starts from it
+                # again, also when the provider's link has expired by then.
+                delivered = f"{filepath}.delivered"
+                have = os.path.isfile(delivered)
+                try:
+                    resp = await client.get(poll_url, headers=headers)
+                except httpx.HTTPError:
+                    if not have:
+                        raise
+                    resp = None
+                if have:
+                    # Only the reported cost is still wanted from the provider.
+                    try:
+                        data = resp.json() if resp is not None and resp.status_code == 200 else {}
+                    except ValueError:
+                        data = {}
+                else:
+                    if local and (resp.status_code in (401, 403, 404) or 300 <= resp.status_code < 400):
+                        # Not transient for a local server: the job is gone, or
+                        # the endpoint (or its key) changed. Retrying would leave
+                        # the job pending for the finaliser's whole 48 h.
+                        m.job_status = "failed"
+                        m.error_code = failed_code
+                        m.error = (
+                            "The local server no longer knows this job (was it restarted?)."
+                            if resp.status_code == 404
+                            else f"The local server refused the status request ({resp.status_code}); check the endpoint and its API key."
+                        )
+                        db.commit()
+                        return True
+                    if resp.status_code not in (200, 202):
+                        # Transient upstream trouble: leave the job pending so the
+                        # next tick retries rather than burning the generation.
+                        logger.warning(
+                            "Polling %s failed: %s %s", media_id, resp.status_code, resp.text[:300]
+                        )
+                        return False
+
+                    data = resp.json()
+                    status = data.get("status")
+                    position = data.get("queue_position")
+                    if isinstance(position, int) and not isinstance(position, bool):
+                        _job_queue_positions[media_id] = position
+
+                    if status in ("failed", "cancelled", "canceled", "expired"):
+                        m.job_status = "failed"
+                        m.error_code = failed_code
+                        m.error = str(
+                            data.get("error") or data.get("message") or "The provider reported a failure."
+                        )[:2000]
+                        db.commit()
+                        return True
+
+                    if status != "completed":
+                        return False
+
+                    url_data = None
+                    if "unsigned_urls" in data and data["unsigned_urls"]:
+                        url_data = data["unsigned_urls"][0]
+                    elif (
+                        "data" in data and isinstance(data["data"], list)
+                        and len(data["data"]) > 0 and "url" in data["data"][0]
+                    ):
+                        url_data = data["data"][0]["url"]
+
                     if not url_data:
                         m.job_status = "failed"
                         m.error_code = failed_code
-                        m.error = "The local server returned an unsafe video URL."
+                        m.error = "The provider reported success but returned no video URL."
                         db.commit()
                         return True
-                    req_headers = local_job_headers(db, m.model, m.owner, url_data) or None
-                else:
-                    req_headers = headers if "openrouter.ai" in url_data else None
-                vid_resp = await client.get(url_data, headers=req_headers)
-                if local and vid_resp.status_code != 200:
-                    m.job_status = "failed"
-                    m.error_code = failed_code
-                    m.error = f"Downloading the finished video from the local server failed ({vid_resp.status_code})."
-                    db.commit()
-                    return True
-                vid_resp.raise_for_status()
-                with open(filepath, "wb") as f:
-                    f.write(vid_resp.content)
+
+                    if local:
+                        url_data = _vetted_local_url(poll_url, url_data)
+                        if not url_data:
+                            m.job_status = "failed"
+                            m.error_code = failed_code
+                            m.error = "The local server returned an unsafe video URL."
+                            db.commit()
+                            return True
+                        req_headers = local_job_headers(db, m.model, m.owner, url_data) or None
+                    else:
+                        req_headers = headers if "openrouter.ai" in url_data else None
+                    vid_resp = await client.get(url_data, headers=req_headers)
+                    if local and vid_resp.status_code != 200:
+                        m.job_status = "failed"
+                        m.error_code = failed_code
+                        m.error = f"Downloading the finished video from the local server failed ({vid_resp.status_code})."
+                        db.commit()
+                        return True
+                    vid_resp.raise_for_status()
+                    with open(f"{delivered}.part", "wb") as f:
+                        f.write(vid_resp.content)
+                    os.replace(f"{delivered}.part", delivered)
+
+            shutil.copyfile(delivered, filepath)
 
             if m.generation_mode == "upscale":
                 from routes.studio import studio_upscale
@@ -2321,6 +2344,7 @@ async def _finalize_video_job(media_id: str) -> bool:
             m.job_status = "completed"
             _set_cost(m, reported_cost(data))
             db.commit()
+            os.remove(delivered)
 
             thumb = await _generate_thumbnail(m)
             if thumb:
@@ -2348,8 +2372,9 @@ async def finalize_pending_video_jobs(max_age_hours: int = 48) -> int:
     db = SessionLocal()
     try:
         fail_orphaned_photo_jobs(db)
-        from routes.studio import studio_voices as voices
+        from routes.studio import studio_exports as exports, studio_voices as voices
         await voices.sweep()
+        await exports.sweep()
         cutoff = datetime.utcnow() - timedelta(hours=max_age_hours)
         rows = (
             db.query(StudioMedia.id)
@@ -2505,7 +2530,9 @@ async def extend_video(request: Request, req: VideoExtendRequest):
 
 
 async def _extend_video(user, req: VideoExtendRequest):
+    from routes.studio import studio_exports as exports
     db = SessionLocal()
+    copy = None  # of the source in the storage
     try:
         # 1. Load source video
         source = db.query(StudioMedia).filter(
@@ -2602,11 +2629,12 @@ async def _extend_video(user, req: VideoExtendRequest):
                 payload = {"model": target_model, "prompt": prompt, **params}
 
             # Upload source video to user's private S3 bucket and generate a presigned HTTPS URL for OpenRouter
-            s3_object_name = f"studio_export_{os.path.basename(source_path)}"
             if as_task and needs_conversion(target_model):
-                video_url = await _upload_converted(target_model, source_path, s3_object_name)
+                copy = exports.Copy(".mp4")
+                video_url = await _upload_converted(target_model, source_path, copy)
             else:
-                video_url = await upload_video_and_get_presigned_url(source_path, s3_object_name, 1800)
+                copy = exports.Copy(os.path.splitext(source_path)[1])
+                video_url = await copy.upload(source_path)
 
             if not as_task:
                 payload["input_video"] = {
@@ -2656,15 +2684,18 @@ async def _extend_video(user, req: VideoExtendRequest):
 
         # 4. Send to OpenRouter
         async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
-            resp = await submit(
+            order = submit(
                 client, "https://openrouter.ai/api/v1/videos", payload=payload, headers=headers,
                 source="OpenRouter API", ok=(200, 202),
             )
+            resp = await (copy.send(order) if copy else order)
 
             data = resp.json()
             url_data = data.get("data", [{}])[0].get("url")
             polling_url = data.get("polling_url")
             job_id = data.get("id")
+            if copy and url_data and not polling_url:
+                copy.keep = False  # the result is here already
 
             media_id = f"stv_{uuid.uuid4().hex[:12]}"
             filename = f"{media_id}.mp4"
@@ -2718,6 +2749,8 @@ async def _extend_video(user, req: VideoExtendRequest):
                         logger.warning("Concatenation failed, keeping segment only: %s", e)
 
             _list_sources(new_media, _photo_source_ids(db, req, user))
+            if copy and polling_url:
+                new_media.export_upload = copy.name  # finalize_video_job deletes it
             stamp(new_media)
             db.add(new_media)
             db.commit()
@@ -2734,6 +2767,8 @@ async def _extend_video(user, req: VideoExtendRequest):
         raise HTTPException(500, str(e))
     finally:
         db.close()
+        if copy:
+            await copy.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2755,7 +2790,9 @@ async def edit_video(request: Request, req: VideoEditRequest):
 
 
 async def _edit_video(user, req: VideoEditRequest):
+    from routes.studio import studio_exports as exports
     db = SessionLocal()
+    copy = None  # of the source in the storage
     try:
         # 1. Load source video
         source, source_path = _source_video(db, req.source_video_id, user)
@@ -2814,11 +2851,12 @@ async def _edit_video(user, req: VideoEditRequest):
 
         # 3. Build payload — upload source video to S3 and generate Presigned URL
         # The link has to last until the provider starts on the job.
-        s3_object_name = f"studio_export_{os.path.basename(source_path)}"
         if needs_conversion(target_model):
-            video_url = await _upload_converted(target_model, source_path, s3_object_name)
+            copy = exports.Copy(".mp4")
+            video_url = await _upload_converted(target_model, source_path, copy)
         else:
-            video_url = await upload_video_and_get_presigned_url(source_path, s3_object_name, 1800)
+            copy = exports.Copy(os.path.splitext(source_path)[1])
+            video_url = await copy.upload(source_path)
 
         payload: Dict[str, Any] = {
             "model": target_model,
@@ -2842,15 +2880,18 @@ async def _edit_video(user, req: VideoEditRequest):
 
         # 4. Send to OpenRouter
         async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
-            resp = await submit(
+            order = submit(
                 client, "https://openrouter.ai/api/v1/videos", payload=payload, headers=headers,
                 source="OpenRouter API", ok=(200, 202),
             )
+            resp = await (copy.send(order) if copy else order)
 
             data = resp.json()
             url_data = data.get("data", [{}])[0].get("url")
             polling_url = data.get("polling_url")
             job_id = data.get("id")
+            if copy and url_data and not polling_url:
+                copy.keep = False  # the result is here already
 
             media_id = f"stv_{uuid.uuid4().hex[:12]}"
             filename = f"{media_id}.mp4"
@@ -2888,6 +2929,8 @@ async def _edit_video(user, req: VideoEditRequest):
                         pass
 
             _list_sources(new_media, _photo_source_ids(db, req, user))
+            if copy and polling_url:
+                new_media.export_upload = copy.name  # finalize_video_job deletes it
             stamp(new_media)
             db.add(new_media)
             db.commit()
@@ -2899,9 +2942,11 @@ async def _edit_video(user, req: VideoEditRequest):
         raise HTTPException(500, str(e))
     finally:
         db.close()
+        if copy:
+            await copy.close()
 
 
-async def _upload_converted(model: str, source_path: str, object_name: str) -> str:
+async def _upload_converted(model: str, source_path: str, copy) -> str:
     """Upload a copy of the video in the format the model insists on."""
     import tempfile
     from routes.studio.studio_ffmpeg import _run_ffmpeg
@@ -2915,7 +2960,7 @@ async def _upload_converted(model: str, source_path: str, object_name: str) -> s
         if code != 0:
             logger.warning("Converting %s for editing failed: %s", source_path, log[-2000:])
             raise StudioError(422, "The source video could not be converted for this model.", "invalid_request")
-        return await upload_video_and_get_presigned_url(converted, f"{os.path.splitext(object_name)[0]}_24fps.mp4", 1800)
+        return await copy.upload(converted)
 
 
 # ---------------------------------------------------------------------------
@@ -3172,3 +3217,4 @@ import routes.studio.studio_compose  # noqa: E402,F401
 import routes.studio.studio_import  # noqa: E402,F401
 import routes.studio.studio_voices  # noqa: E402,F401
 import routes.studio.studio_upscale  # noqa: E402,F401
+import routes.studio.studio_exports  # noqa: E402,F401

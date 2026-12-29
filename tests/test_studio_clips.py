@@ -496,3 +496,24 @@ async def test_a_film_plays_on_a_phone(tmp_path, before_ffmpeg_8, size, rate, le
     assert data.index(b"moov") < data.index(b"mdat")  # faststart
     assert float(picture["duration"]) == pytest.approx(length, abs=0.09)
     assert float(audio["duration"]) == pytest.approx(length, abs=0.09)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("delay", ["0.5", "1.4"])
+async def test_a_picture_track_that_starts_late_does_not_shift_the_film(tmp_path, delay):
+    plain, late = tmp_path / "plain.mp4", tmp_path / "late.mp4"
+    _make(plain, "-f", "lavfi", "-i", "testsrc=s=320x180:r=24:d=1", "-pix_fmt", "yuv420p")
+    _make(late, "-itsoffset", delay, "-i", str(plain), "-f", "lavfi", "-i", "sine=440:d=1",
+          "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac")
+    info = await ff.get_video_info(str(late))
+    parts = [{**info, "path": str(late), "duration": info["video_duration"]},
+             {**await ff.get_video_info(str(plain)), "path": str(plain), "duration": 1.0}]
+    film = tmp_path / "film.mp4"
+    code, log = await ff._run_ffmpeg(clips.concat_command(parts, str(film)))
+    assert code == 0, log
+    streams = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(film)],
+        check=True, capture_output=True).stdout)["streams"]
+    for stream in streams:
+        assert float(stream["start_time"]) == pytest.approx(0, abs=0.05)
+        assert float(stream["duration"]) == pytest.approx(2, abs=0.09)

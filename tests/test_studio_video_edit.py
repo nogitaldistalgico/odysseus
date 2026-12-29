@@ -19,6 +19,7 @@ import routes.studio.studio_ffmpeg as ff
 import routes.studio.studio_requests as rq
 import routes.studio.studio_routes as sr
 import routes.studio.studio_video_edit as ve
+import src.s3_utils as s3
 from core.database import Base, ModelEndpoint, StudioCharacter, StudioMedia, StudioRequest
 from routes.studio.studio_preprocess import supports_video_editing
 
@@ -93,6 +94,9 @@ def studio(monkeypatch, tmp_path):
         state.uploads.append((name, expiration))
         return f"https://s3.example/{name}"
 
+    async def delete(names):
+        pass
+
     async def info(path):
         return {"duration": 6.0, "width": 1920, "height": 1080, "fps": 30.0}
 
@@ -112,6 +116,7 @@ def studio(monkeypatch, tmp_path):
     monkeypatch.setattr(ff, "_run_ffmpeg", run)
     monkeypatch.setattr(httpx, "AsyncClient", Client)
     monkeypatch.setattr(rq, "_running", {})
+    monkeypatch.setattr(s3, "delete_objects", delete)
     return state
 
 
@@ -155,7 +160,7 @@ async def test_each_provider_gets_what_it_takes(studio, model, chosen, settings,
     assert payload["task"] == "edit" and "input_video" not in payload
     assert {k: v for k, v in payload.items() if k in ALL} == settings
     assert payload["input_references"] == [
-        {"type": "video_url", "video_url": {"url": "https://s3.example/studio_export_stv_six.mp4"}}]
+        {"type": "video_url", "video_url": {"url": f"https://s3.example/{studio.uploads[0][0]}"}}]
     assert media["ignored_parameters"] == ignored and media["source_media_id"] == "stv_six"
 
 
@@ -260,7 +265,7 @@ async def test_muse_gets_a_converted_copy(studio):
     (command,) = studio.commands
     assert command[command.index("-t") + 1] == "30"
     assert "scale=1280:720,setsar=1,fps=24" in command and command[-1].endswith("source.mp4")
-    assert studio.uploads[0][0] == "studio_export_stv_six_24fps.mp4"
+    assert studio.uploads[0][0].startswith("studio_exports/") and studio.uploads[0][0].endswith(".mp4")
     studio.code = 1
     failed = _body(await _edit(MUSE, client_request_id="edit-00002"))
     assert failed["error_code"] == "invalid_request" and len(studio.posts) == 1

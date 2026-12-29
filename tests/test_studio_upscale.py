@@ -19,6 +19,7 @@ import routes.studio.studio_ffmpeg as ff
 import routes.studio.studio_requests as rq
 import routes.studio.studio_routes as sr
 import routes.studio.studio_upscale as up
+import src.s3_utils as s3
 from core.database import Base, ModelEndpoint, StudioMedia, StudioRequest
 from routes.studio.studio_preprocess import supports_video_editing
 
@@ -84,6 +85,9 @@ def studio(monkeypatch, tmp_path):
         state.uploads.append((name, expiration))
         return f"https://s3.example/{name}"
 
+    async def delete(names):
+        pass
+
     async def info(path):
         return dict(state.info)
 
@@ -102,6 +106,7 @@ def studio(monkeypatch, tmp_path):
     monkeypatch.setattr(sr, "get_video_info", info)
     monkeypatch.setattr(httpx, "AsyncClient", Client)
     monkeypatch.setattr(rq, "_running", {})
+    monkeypatch.setattr(s3, "delete_objects", delete)
     return state
 
 
@@ -127,9 +132,10 @@ async def test_the_order_is_what_the_guide_describes(studio):
     (payload,) = studio.posts
     assert payload == {
         "model": up.MODEL, "prompt": "Upscale this clip.", "upscale_factor": 1.5, "creativity": 0,
-        "input_references": [{"type": "video_url", "video_url": {"url": "https://s3.example/studio_export_stv_film.mp4"}}],
+        "input_references": [{"type": "video_url", "video_url": {"url": f"https://s3.example/{studio.uploads[0][0]}"}}],
     }
-    assert studio.uploads == [("studio_export_stv_film.mp4", 1800)]
+    ((name, seconds),) = studio.uploads
+    assert name.startswith("studio_exports/") and name.endswith(".mp4") and seconds == 1800
     assert (media["job_status"], media["job_id"], media["generation_mode"]) == ("pending", POLL, "upscale")
     assert (media["width"], media["height"], media["source_media_id"]) == (1920, 1080, "stv_film")
     assert media["source_media_ids"] == ["stv_film"] and media["hidden"] is False and media["prompt"] == "a film"
@@ -245,6 +251,13 @@ async def test_the_models_say_whether_it_can_be_done(studio, monkeypatch):
     assert "video_upscale" not in await sr.get_studio_models(_request())
 
 
+@pytest.mark.parametrize(("picture", "container", "billed"), [(10.0, 10.0, 10), (10.04, 10.04, 11), (10.0, 10.02, 11)])
+async def test_the_ceiling_is_never_below_what_is_sent(studio, picture, container, billed):
+    studio.info.update(video_duration=picture, duration=container)
+    priced = await _estimate()
+    assert priced["usd"] >= 0.035 * 2.0736 * billed - 1e-9 and priced["usd"] < 0.035 * 2.0736 * billed + 0.0001
+
+
 # --- The delivered file, with real ffmpeg -----------------------------------
 
 def _make(path, *args):
@@ -298,6 +311,27 @@ async def test_a_result_with_its_own_sound_is_left_alone(tmp_path, source_sound)
     source, result = tmp_path / "source.mp4", tmp_path / "result.mp4"
     _video(source, sound=source_sound)
     _video(result, sound=1000)
+    delivered = result.read_bytes()
+    assert await up.finish(str(result), str(source)) is None and result.read_bytes() == delivered
+
+
+SILENCE = ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-shortest"]
+
+
+@needs_ffmpeg
+async def test_a_mute_sound_track_is_replaced_by_the_sound_of_the_source(tmp_path):
+    source, result = tmp_path / "source.mp4", tmp_path / "result.mp4"
+    _video(source, sound=440)
+    _make(result, "-f", "lavfi", "-i", "testsrc=s=480x270:r=24:d=2", *SILENCE, "-t", "2", "-pix_fmt", "yuv420p")
+    assert await up.finish(str(result), str(source)) is None
+    assert _sound_bytes(result) == _sound_bytes(source)
+
+
+@needs_ffmpeg
+async def test_a_mute_source_leaves_a_mute_result_alone(tmp_path):
+    source, result = tmp_path / "source.mp4", tmp_path / "result.mp4"
+    for path in (source, result):
+        _make(path, "-f", "lavfi", "-i", "testsrc=s=480x270:r=24:d=2", *SILENCE, "-t", "2", "-pix_fmt", "yuv420p")
     delivered = result.read_bytes()
     assert await up.finish(str(result), str(source)) is None and result.read_bytes() == delivered
 

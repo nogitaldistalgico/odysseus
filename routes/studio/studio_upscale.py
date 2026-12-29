@@ -21,6 +21,7 @@ from typing import Any, Dict, Literal, Optional
 import httpx
 from fastapi import HTTPException, Request
 
+import routes.studio.studio_exports as exports
 import routes.studio.studio_ffmpeg as ff
 import routes.studio.studio_routes as studio
 from core.database import StudioMedia
@@ -38,6 +39,7 @@ MAX_FACTOR = 3  # what precise mode takes
 MAX_SECONDS = 300  # ours, as long as the catalogue names no limit
 _PRICE_SKU = "cents_per_megapixel_second_precise"
 _SYNC_TOLERANCE = 0.1  # seconds the picture may differ before the sound is off
+_MUTE_DB = -60.0  # a track whose loudest sample is below this cannot be heard
 _MAX_LEVEL = 52
 
 
@@ -57,6 +59,8 @@ async def _source(db, media_id: str, user) -> tuple:
     if not ff.is_ffmpeg_available():
         raise StudioError(503, "FFmpeg is not installed on the server.", "not_configured")
     info = await ff.get_video_info(path)
+    # For the price the longer of picture and file: a ceiling must not be short.
+    info["billed"] = max(info.get("duration") or 0, info.get("video_duration") or 0)
     info["duration"] = info.get("video_duration") or info.get("duration")
     if not (info.get("duration") and info.get("width") and info.get("height")):
         raise _refuse("The source video cannot be read.")
@@ -93,7 +97,7 @@ def _cost(constraints: Dict[str, Any], plan: Dict[str, Any], seconds: float) -> 
     except (KeyError, TypeError, ValueError):
         return {"usd": None, "basis": "no price per megapixel and second published", "sku": None}
     megapixels = plan["width"] * plan["height"] / 1_000_000
-    usd = math.ceil(cents * megapixels * math.ceil(seconds - 0.05) * 100) / 10000
+    usd = math.ceil(cents * megapixels * math.ceil(seconds) * 100) / 10000
     return {"usd": usd, "basis": "megapixels of the result times whole seconds", "sku": _PRICE_SKU}
 
 
@@ -135,7 +139,7 @@ async def estimate(user, source_video_id: str, resolution: Optional[str]) -> Dic
         db.close()
     plan = _plan(constraints, info, resolution or "1080p")
     return {
-        **_cost(constraints, plan, info["duration"]),
+        **_cost(constraints, plan, info["billed"]),
         "model": MODEL, "duration": info["duration"], "currency": "USD",
     }
 
@@ -150,6 +154,7 @@ async def upscale_video(request: Request, req: VideoUpscaleRequest):
 
 async def _upscale(user, req: VideoUpscaleRequest) -> Dict[str, Any]:
     db = studio.SessionLocal()
+    copy = None  # of the source in the storage
     try:
         source, source_path, info = await _source(db, req.source_video_id, user)
         api_key = studio.get_openrouter_api_key(db)
@@ -159,12 +164,12 @@ async def _upscale(user, req: VideoUpscaleRequest) -> Dict[str, Any]:
         plan = _plan(constraints, info, req.resolution)
 
         async def _ceiling():
-            return _cost(constraints, plan, info["duration"])
+            return _cost(constraints, plan, info["billed"])
         # Before the upload: a refused order leaves nothing behind.
         await approve_cost(_ceiling)
 
-        video_url = await studio.upload_video_and_get_presigned_url(
-            source_path, f"studio_export_{os.path.basename(source_path)}", 1800)
+        copy = exports.Copy(os.path.splitext(source_path)[1])
+        video_url = await copy.upload(source_path)
         payload = {
             "model": MODEL,
             # The guide needs none, the model's own page lists one.
@@ -179,10 +184,10 @@ async def _upscale(user, req: VideoUpscaleRequest) -> Dict[str, Any]:
             "X-OpenRouter-Title": "Odysseus Studio",
         }
         async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
-            resp = await submit(
+            resp = await copy.send(submit(
                 client, "https://openrouter.ai/api/v1/videos", payload=payload, headers=headers,
                 source="OpenRouter API", ok=(200, 202),
-            )
+            ))
         data = resp.json()
         # Without the link, the documented address: the video is paid for.
         polling = data.get("polling_url") or (data.get("id") and f"/api/v1/videos/{data['id']}")
@@ -195,6 +200,8 @@ async def _upscale(user, req: VideoUpscaleRequest) -> Dict[str, Any]:
             duration=info["duration"], width=plan["width"], height=plan["height"],
         )
         media.source_media_ids = json.dumps([req.source_video_id])
+        if polling:
+            media.export_upload = copy.name  # finalize_video_job deletes it
         stamp(media)
         db.add(media)
         db.commit()
@@ -206,6 +213,8 @@ async def _upscale(user, req: VideoUpscaleRequest) -> Dict[str, Any]:
         raise HTTPException(500, str(e))
     finally:
         db.close()
+        if copy:
+            await copy.close()
 
 
 def _photos_command(info: Dict[str, Any], source: str, output: str) -> Optional[list]:
@@ -237,9 +246,16 @@ async def _rewrite(command: list) -> None:
             os.remove(output)
 
 
+async def _mute(path: str) -> Optional[bool]:
+    """Whether the sound of a file cannot be heard; None when it has none or it
+    cannot be measured."""
+    peak = await ff.get_peak_volume(path)
+    return None if peak is None else peak <= _MUTE_DB
+
+
 async def finish(path: str, source_path: Optional[str]) -> Optional[str]:
     """Make the delivered file at *path* fit for keeping: a format the Photos
-    app takes, and the sound of the source if it came without. Returns a note
+    app takes, and the sound of the source if it came without or mute. Returns a note
     for the media item when something of this did not work: the video is paid
     for and stays either way."""
     if not ff.is_ffmpeg_available():
@@ -254,9 +270,10 @@ async def finish(path: str, source_path: Optional[str]) -> Optional[str]:
             logger.warning("Converting %s failed: %s", path, e)
             notes.append("The video could not be converted for the Photos app.")
 
-    if result.get("has_audio"):
+    there = bool(source_path) and os.path.isfile(source_path)
+    if result.get("has_audio") and not (there and await _mute(path) and await _mute(source_path) is False):
         return " ".join(notes) or None
-    source = await ff.get_video_info(source_path) if source_path and os.path.isfile(source_path) else {}
+    source = await ff.get_video_info(source_path) if there else {}
     if not source:
         notes.append("The source video is gone, so its sound could not be added.")
     elif source.get("has_audio"):

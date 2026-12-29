@@ -146,15 +146,26 @@ Fest im Code steht nur, was der Katalog nicht hergibt: die Regeln in `_PROSE` (`
 
 Tests: `tests/test_studio_video_edit.py`.
 
+### Kopie der Vorlage im Speicher
+
+Bearbeiten, Verlängern und Hochrechnen geben dem Anbieter die Vorlage als Link auf eine Kopie im S3-Speicher, je Auftrag eine unter `studio_exports/<zufällig>`. Code: `routes/studio/studio_exports.py`.
+
+- Gelöscht wird sie, wenn der Auftrag fertig, gescheitert oder abgelehnt ist.
+- Ist offen, ob der Auftrag angekommen ist (Zeitüberschreitung, 500), bleibt sie. Solche und nach einem Neustart oder Speicherausfall liegen gebliebene Kopien räumt die Hintergrundschleife weg, sobald sie 90 Minuten alt sind (der Link gilt 30).
+- Kopien aus der Zeit davor heißen `studio_export_…` und werden nicht angefasst.
+- Das fertige Video wird als `<Datei>.delivered` geladen und bleibt so, bis der Auftrag abgeschlossen ist. Wird die Nachbearbeitung unterbrochen, beginnt sie damit von vorn, auch wenn der Link des Anbieters abgelaufen ist.
+
+Tests: `tests/test_studio_exports.py`.
+
 ## Media Studio: Videos hochrechnen
 
 `POST /api/studio/upscale-video` rechnet ein eigenes Video (auch einen geschnittenen Film) mit `black-forest-labs/flux-video-upscale` über OpenRouter auf 1080p hoch (kurze Seite). Felder: `source_video_id`, `resolution` (bisher nur `"1080p"`), dazu `client_request_id`, `max_cost_usd`, `hidden`. Weg und Abfrage wie bei `edit-video`. Code: `routes/studio/studio_upscale.py`.
 
 - Mit 422 und ohne Kosten abgelehnt: Vorlage schon so groß, mehr als 3-fach, länger als `max_seconds` (300, solange OpenRouter keine Grenze nennt), nicht lesbar.
-- Kommt das Ergebnis ohne Ton, legt das Studio den Ton der Vorlage darunter. Was die Fotos-App nicht nimmt, wird umgewandelt. Scheitert etwas davon, bleibt das bezahlte Video erhalten und `error` nennt es.
-- Preis vorab: `estimate-cost` mit `operation: "upscale_video"`, `source_video_id` (Bildpunkte des Ergebnisses mal Sekunden mal Katalogpreis).
+- Kommt das Ergebnis ohne Ton oder mit stummer Tonspur (unter -60 dB, die Vorlage darüber), legt das Studio den Ton der Vorlage darunter. Was die Fotos-App nicht nimmt, wird umgewandelt. Scheitert etwas davon, bleibt das bezahlte Video erhalten und `error` nennt es.
+- Preis vorab: `estimate-cost` mit `operation: "upscale_video"`, `source_video_id` (Bildpunkte des Ergebnisses mal aufgerundete Sekunden mal Katalogpreis; es zählt das Längere aus Bild und Datei).
 - `video_upscale` in `/api/studio/models` sagt, dass der Server es kann. Nötig sind ffmpeg, OpenRouter-Schlüssel und der S3-Speicher.
-- Die Doku von OpenRouter (gelesen am 29.12.2026) nennt weder Höchstlänge noch Ton oder Format des Ergebnisses. Mit echten Aufträgen ist nichts davon geprüft.
+- Die Doku von OpenRouter (gelesen am 29.12.2026) nennt weder Höchstlänge noch Ton oder Format des Ergebnisses. Ein echter Auftrag am 30.12.2026 lief samt Ton durch; die Grenzen sind nicht ausgemessen.
 
 Tests: `tests/test_studio_upscale.py`.
 

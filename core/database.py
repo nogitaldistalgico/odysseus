@@ -607,6 +607,7 @@ class StudioMedia(TimestampMixin, Base):
     grounding          = Column(Text, nullable=True)     # JSON: what a web search for this picture found
     voice_character_ids = Column(Text, nullable=True)    # JSON: characters whose recording went along
     voice_uploads      = Column(Text, nullable=True)     # JSON: its copies in the storage, until deleted
+    export_upload      = Column(String, nullable=True)   # copy of the source video in the storage, until deleted
 
     __table_args__ = (
         Index('ix_studio_media_active', 'is_active', 'created_at'),
@@ -3195,6 +3196,7 @@ def _migrate_add_studio_media_columns():
             ("grounding", "TEXT"),
             ("voice_character_ids", "TEXT"),
             ("voice_uploads", "TEXT"),
+            ("export_upload", "VARCHAR"),
         ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE studio_media ADD COLUMN {name} {ddl}")

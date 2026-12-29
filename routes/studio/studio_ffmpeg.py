@@ -189,6 +189,16 @@ async def get_sound_length(path: str) -> Optional[float]:
     return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
 
+async def get_peak_volume(path: str) -> Optional[float]:
+    """The loudest sample of the first sound track in dB (0 is full scale),
+    None without a track or when it cannot be read."""
+    code, log = await _run_ffmpeg(
+        ["ffmpeg", "-nostdin", *INPUT_GUARD, "-i", path, "-map", "0:a:0", "-af", "volumedetect", "-f", "null", "-"],
+        timeout=300)
+    found = re.search(r"max_volume: (-inf|-?\d+(?:\.\d+)?) dB", log) if code == 0 else None
+    return float(found.group(1)) if found else None
+
+
 async def concatenate_videos(path_1: str, path_2: str, output_path: str) -> str:
     """Concatenate two videos, re-encoding when stream copy would not be safe.
 
