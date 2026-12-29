@@ -3,6 +3,7 @@ real files; the others check what ffmpeg is told and who may use what."""
 import asyncio
 import cmath
 import json
+import re
 import shutil
 import subprocess
 from types import SimpleNamespace
@@ -443,3 +444,55 @@ async def test_the_length_of_a_sound_is_measured_not_guessed(tmp_path):
     assert abs((await ff.get_video_info(str(path)))["duration"] - 8) > 1
     assert await ff.get_sound_length(str(path)) == pytest.approx(8, abs=0.1)
     assert await ff.get_sound_length(str(tmp_path / "missing.mp3")) is None
+
+
+@pytest.fixture
+def before_ffmpeg_8(monkeypatch):
+    """The server's ffmpeg 7 forgets the frame rate in every setpts; 8 does so
+    only when told. Without a rate x264 names level 6.2, which phones refuse."""
+    run = ff._run_ffmpeg
+    help_text = subprocess.run(["ffmpeg", "-hide_banner", "-h", "filter=setpts"], capture_output=True, text=True).stdout
+
+    async def forgetful(cmd, timeout=None):
+        if "strip_fps" in help_text:
+            cmd = [re.sub(r"(?<![a-z])setpts=([^,;\[]+)", r"setpts=\1:strip_fps=1", part) for part in cmd]
+        return await run(cmd, timeout)
+
+    monkeypatch.setattr(ff, "_run_ffmpeg", forgetful)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize(("size", "rate", "level"), [
+    ("1280x720", "24", 40), ("1280x720", "24000/1001", 40), ("1920x1080", "60", 42), ("3840x2160", "30", 51),
+])
+@pytest.mark.parametrize("sound", ["clips", "music", "voice past the end"])
+async def test_a_film_plays_on_a_phone(tmp_path, before_ffmpeg_8, size, rate, level, sound):
+    parts = []
+    for name, of_rate in (("a", rate), ("b", "25")):  # the first clip sets the rate
+        path = tmp_path / f"{name}.mp4"
+        _make(path, "-f", "lavfi", "-i", f"color=red:s={size}:r={of_rate}:d=1",
+              "-f", "lavfi", "-i", "sine=440:d=1", "-shortest", "-pix_fmt", "yuv420p")
+        info = await ff.get_video_info(str(path))
+        parts.append({**info, "path": str(path), "duration": info["video_duration"]})
+    _make(tmp_path / "s.wav", "-f", "lavfi", "-i", "sine=220:d=1.5")
+    extra, length = {}, sum(p["duration"] for p in parts)
+    if sound == "music":
+        extra = {"audio": str(tmp_path / "s.wav")}
+    elif sound == "voice past the end":
+        extra = {"voices": [{**_voice(1.5, 1.5), "path": str(tmp_path / "s.wav")}]}
+        length = 3.0
+    film = tmp_path / "film.mp4"
+    code, log = await ff._run_ffmpeg(clips.concat_command(parts, str(film), **extra))
+    assert code == 0, log
+
+    streams = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(film)],
+        check=True, capture_output=True).stdout)["streams"]
+    picture, audio = sorted(streams, key=lambda s: s["codec_type"], reverse=True)
+    assert picture["level"] <= level
+    assert (picture["codec_name"], picture["codec_tag_string"], picture["pix_fmt"]) == ("h264", "avc1", "yuv420p")
+    assert audio["codec_name"] == "aac"
+    data = film.read_bytes()
+    assert data.index(b"moov") < data.index(b"mdat")  # faststart
+    assert float(picture["duration"]) == pytest.approx(length, abs=0.09)
+    assert float(audio["duration"]) == pytest.approx(length, abs=0.09)

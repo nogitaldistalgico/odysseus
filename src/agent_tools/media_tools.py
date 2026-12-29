@@ -68,6 +68,16 @@ _WHISPER_LANGUAGE_ALIASES = {
 }
 
 
+def _keep_rate(streams: list) -> str:
+    """Filter to append after setpts. ffmpeg 7 forgets the frame rate there,
+    and without one x264 names level 6.2, which phones refuse."""
+    for stream in streams:
+        num, _, den = str(stream.get("avg_frame_rate") or "").partition("/")
+        if stream.get("codec_type") == "video" and num.isdigit() and den.isdigit() and int(num) and int(den):
+            return f",fps={num}/{den}" if int(num) <= 60 * int(den) else ",fps=60"
+    return ""
+
+
 def _parse_seconds(value, *, default: float) -> float:
     if value in (None, ""):
         return default
@@ -1063,16 +1073,16 @@ class InspectMediaTool:
         if not math.isfinite(duration) or duration <= 0:
             return {"error": "video duration is not positive", "exit_code": 1}
         stream_probe = await _run_video_probe(
-            [ffprobe, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(path)]
+            [ffprobe, "-v", "error", "-show_entries", "stream=codec_type,avg_frame_rate", "-of", "json", str(path)]
         )
         try:
-            has_audio = any(
-                stream.get("codec_type") == "audio"
-                for stream in json.loads(stream_probe.stdout).get("streams", [])
-                if isinstance(stream, dict)
-            )
+            streams = [
+                stream for stream in json.loads(stream_probe.stdout).get("streams", []) if isinstance(stream, dict)
+            ]
         except (TypeError, ValueError, json.JSONDecodeError):
-            has_audio = False
+            streams = []
+        has_audio = any(stream.get("codec_type") == "audio" for stream in streams)
+        keep_rate = _keep_rate(streams)
 
         try:
             normalized_duration_range = False
@@ -1755,7 +1765,7 @@ class InspectMediaTool:
                     for index, (segment_start, segment_end) in enumerate(segments):
                         filters.append(
                             f"[0:v]trim=start={segment_start:.3f}:end={segment_end:.3f},"
-                            f"setpts=PTS-STARTPTS[v{index}]"
+                            f"setpts=PTS-STARTPTS{keep_rate}[v{index}]"
                         )
                         concat_inputs.append(f"[v{index}]")
                         if has_audio:
@@ -1787,7 +1797,7 @@ class InspectMediaTool:
                         "exit_code": 1,
                     }
                 if speed != 1.0:
-                    clip_command.extend(["-filter:v", f"setpts=PTS/{speed:g}"])
+                    clip_command.extend(["-filter:v", f"setpts=PTS/{speed:g}{keep_rate}"])
                     if has_audio:
                         # atempo accepts 0.5..2.0; chain factors for the wider
                         # supported speed range while preserving pitch.

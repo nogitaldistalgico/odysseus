@@ -187,9 +187,11 @@ def concat_command(clips: List[Dict[str, Any]], output: str, *, audio: Optional[
 
     graph, joined = [], ""
     for i, clip in enumerate(clips):
+        # fps after setpts: ffmpeg 7 forgets the frame rate in setpts, and without
+        # one tpad holds nothing and x264 names level 6.2, which phones refuse.
         graph.append(
             f"[{i}:v:0]scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps:g},format=yuv420p,setpts=PTS-STARTPTS[v{i}]"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS,fps={fps:g},format=yuv420p[v{i}]"
         )
         joined += f"[v{i}]"
         if with_sound:

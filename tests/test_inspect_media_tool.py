@@ -3,6 +3,7 @@ import base64
 import functools
 import io
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -2130,3 +2131,42 @@ def test_visual_frames_are_uniformly_bounded_within_one_media_result(monkeypatch
         "data:image/jpeg;base64,2",
         "data:image/jpeg;base64,4",
     ]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
+@pytest.mark.parametrize(("order", "seconds"), [
+    ({"segments": [{"start": 0, "end": 1}, {"start": 1, "end": 2}]}, 2),
+    ({"start": 0, "end": 2, "speed": 2}, 1),
+])
+def test_inspect_media_exports_keep_a_frame_rate(tmp_path: Path, monkeypatch, order, seconds):
+    """ffmpeg 7 forgets the rate in setpts and x264 then names level 6.2,
+    which phones refuse; ffmpeg 8 does so only when told."""
+    from src.agent_tools import media_tools
+
+    help_text = subprocess.run(["ffmpeg", "-hide_banner", "-h", "filter=setpts"], capture_output=True, text=True).stdout
+    run = media_tools._run
+
+    def forgetful(command, timeout=60):
+        if "strip_fps" in help_text:
+            command = [re.sub(r"(?<![a-z])setpts=([^,;\[]+)", r"setpts=\1:strip_fps=1", part) for part in command]
+        return run(command, timeout)
+
+    monkeypatch.setattr(media_tools, "_run", forgetful)
+    subprocess.run([
+        "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=s=1280x720:r=24:d=2",
+        "-pix_fmt", "yuv420p", "-y", str(tmp_path / "video.mp4"),
+    ], check=True)
+    token = _active_workspace.set(str(tmp_path))
+    try:
+        result = asyncio.run(InspectMediaTool().execute(json.dumps({
+            "path": "/workspace/video.mp4", "output_path": "/workspace/cut.mp4", **order,
+        }), {}))
+    finally:
+        _active_workspace.reset(token)
+
+    assert result["exit_code"] == 0, result
+    stream = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(tmp_path / "cut.mp4")],
+        check=True, capture_output=True).stdout)["streams"][0]
+    assert stream["level"] <= 40
+    assert float(stream["duration"]) == pytest.approx(seconds, abs=0.09)
