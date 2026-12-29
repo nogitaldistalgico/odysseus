@@ -114,6 +114,19 @@ Tests: `tests/test_studio_compose.py`.
 
 `POST /api/studio/import` macht aus einem eigenen Upload (`upload_id`) ein gewöhnliches Studio-Bild mit `generation_mode: "upload"`, etwa als Startbild für ein Video. `client_request_id` ist Pflicht, `hidden` freiwillig. Die Antwort ist sofort fertig, die Datei bleibt unverändert, Kosten entstehen nicht. PNG, JPEG und WebP bis 67 Megapixel. Fremde oder fehlende Uploads ergeben 404, alles andere 422. `image_import` in `GET /api/studio/image-ops` zeigt, dass es den Aufruf gibt. Code: `routes/studio/studio_import.py`. Tests: `tests/test_studio_import.py`.
 
+## Media Studio: Stimme eines Charakters
+
+Ein Charakter kann eine kurze Aufnahme bekommen, deren Klang manche Videomodelle nachahmen. Code: `routes/studio/studio_voices.py`.
+
+- `PUT /api/studio/characters/{id}/voice` (multipart `file`, WAV, MP3 oder M4A bis 15 MB, 3 bis 15 s), `GET` zum Anhören, `DELETE` zum Löschen. `PATCH /api/studio/characters/{id}` mit `voice_enabled` schaltet sie ein und aus. Alles nur für den Besitzer. Der Server wandelt in WAV um und entfernt dabei Metadaten.
+- `GET /api/studio/characters` nennt `has_voice`, `voice_enabled` und `voice_seconds`.
+- `generate/video` mit `voice_character_ids` schickt genau diese Aufnahmen in dieser Reihenfolge mit, höchstens 5 und zusammen 15 s. Jeder Eintrag muss auch in `character_ids` stehen. Wer nur zu sehen ist, bleibt weg. Leer oder weggelassen geht keine Stimme mit. Wer was sagt, gehört in den Prompt. Am Ergebnis nennt `voice_character_ids`, wessen Stimme mitging.
+- `supports_voice_references` steht je Videomodell in `/api/studio/models`, bisher nur bei Wan 3.0. Der Katalog nennt bei mehr Modellen Ton als Eingabe, unterscheidet aber nicht, wozu.
+- 422 statt eines bezahlten Videos ohne die bestellte Stimme: bei anderen Modellen, mit erstem oder letztem Bild (OpenRouter lässt dann die Vorlagen weg), bei Charakteren ohne eingeschaltete Stimme oder außerhalb von `character_ids` und bei `generate_audio: false`.
+- OpenRouter nimmt Aufnahmen nur über eine öffentliche Adresse. Die Kopie liegt dafür unter einem zufälligen Namen im S3-Speicher, der signierte Link gilt 30 Minuten. Gelöscht wird sie, sobald der Auftrag fertig oder gescheitert ist, sonst räumt der Hintergrundlauf sie nach Ablauf des Links weg.
+
+Tests: `tests/test_studio_voices.py`. Einer davon braucht ein installiertes ffmpeg.
+
 ## Media Studio: Angaben zu den Modellen
 
 Fähigkeiten, erlaubte Werte, Grenzen und Preise kommen aus dem Katalog von OpenRouter (`/videos/models`, `/images/models`, `/images/models/{id}/endpoints`, `/models`), auch die Preise für den direkten Google-Weg. Neue Felder des Katalogs stehen über `video_constraints` in `routes/studio/studio_preprocess.py` sofort zur Verfügung.
