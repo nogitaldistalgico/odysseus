@@ -353,6 +353,68 @@ async def test_the_cap_covers_what_is_really_sent(studio, monkeypatch):
     assert _body(await _video(duration=1, max_cost_usd=1.6))["estimated_cost_usd"] == 1.6
 
 
+# As the catalogue describes them; the lengths and prices are what matters.
+LONG_ONLY = {"supported_durations": [6, 10], "supported_resolutions": ["720p", "1080p"], "pricing_skus": {
+    "duration_seconds_720p": "0.05", "duration_seconds_1080p": "0.08"}}
+WITH_SOUND = {"supported_durations": [4, 6, 8], "supported_resolutions": ["720p", "4K"], "generate_audio": True,
+              "pricing_skus": {"duration_seconds_with_audio": "0.40", "duration_seconds_without_audio": "0.20",
+                               "duration_seconds_with_audio_4k": "0.60", "duration_seconds_without_audio_4k": "0.40"}}
+PER_PICTURE = {"supported_durations": [5, 10], "supported_resolutions": ["480p"], "pricing_skus": {
+    "duration_seconds_480p": "0.02", "reference_input_images": "0.04", "reference_duration_seconds_480p": "0.025"}}
+UNLISTED = {"pricing_skus": {"duration_seconds": "0.1"}}  # nobody says how long its videos are
+
+
+@pytest.mark.parametrize(("model", "settings", "pictures", "usd", "most"), [
+    (LONG_ONLY, {"duration": 4, "resolution": "720p"}, 0, 0.2, 0.3),   # cannot make four seconds
+    (LONG_ONLY, {"duration": 6, "resolution": "720p"}, 0, 0.3, 0.3),
+    (LONG_ONLY, {"duration": 6}, 0, None, 0.48),                       # resolution open
+    (WITH_SOUND, {"duration": 4, "resolution": "720p", "generate_audio": False}, 0, 0.8, 0.8),
+    (WITH_SOUND, {"duration": 4, "resolution": "720p"}, 0, 0.8, 1.6),  # sound open
+    (WITH_SOUND, {}, 0, 0.8, 4.8),                                     # everything open
+    (PER_PICTURE, {"duration": 5, "resolution": "480p"}, 2, 0.1, 0.205),
+    (UNLISTED, {"duration": 5}, 0, 0.5, None),
+])
+async def test_the_highest_price_is_the_one_the_order_is_held_against(
+    studio, monkeypatch, model, settings, pictures, usd, most,
+):
+    async def constraints(model_id):
+        return model
+
+    monkeypatch.setattr(sr, "get_model_constraints", constraints)
+    monkeypatch.setattr(sr, "_get_preprocessed_base64_data_url", lambda *args: "data:image/png;base64,x")
+    studio.provider.answer = (202, {"id": "gen-1", "polling_url": "https://openrouter.ai/api/v1/videos/gen-1"})
+    preview = await sr.estimate_cost(_request(), sr.CostEstimateRequest(
+        model="acme/film", reference_image_count=pictures, **settings))
+    assert preview["usd"] == (None if usd is None else pytest.approx(usd))
+    assert preview["max_usd"] == (None if most is None else pytest.approx(most))
+
+    frames = [{"id": f"st_{i}", "role": role} for i, role in enumerate(("first_frame", "last_frame")[:pictures])]
+    order = dict(settings, media_references=frames, upload_method="base64")
+    if most is None:
+        assert _body(await _video(**order, max_cost_usd=1000))["error_code"] == "cost_limit"
+        return
+    refused = _body(await _video(**order, max_cost_usd=preview["max_usd"] - 0.001))
+    assert refused["error_code"] == "cost_limit" and studio.provider.posts == []
+    assert _body(await _video(**order, max_cost_usd=preview["max_usd"]))["estimated_cost_usd"] == preview["max_usd"]
+
+
+async def test_a_continuation_of_an_unknown_length_has_no_highest_price(studio, monkeypatch):
+    async def constraints(model_id):
+        return {**LONG_ONLY, "supported_tasks": ["generate", "extend"]}
+
+    monkeypatch.setattr(sr, "get_model_constraints", constraints)
+    preview = await sr.estimate_cost(_request(), sr.CostEstimateRequest(
+        model="acme/film", duration=6, resolution="720p", is_continuation=True))
+    assert preview["usd"] == pytest.approx(0.3) and preview["max_usd"] is None
+
+
+async def test_pictures_and_local_models_have_one_price(studio):
+    for fields, usd in (({"model": MODEL, "resolution": "2K"}, 0.075), ({"model": MODEL}, None),
+                        ({"model": "local/ep1/painter"}, 0.0)):
+        preview = await sr.estimate_cost(_request(), sr.CostEstimateRequest(**fields))
+        assert (preview["usd"], preview["max_usd"]) == (usd, usd)
+
+
 async def test_a_repeat_that_does_not_want_to_wait_does_not(studio):
     studio.provider.gate = asyncio.Event()
     first = asyncio.create_task(_order(client_request_id=RID))

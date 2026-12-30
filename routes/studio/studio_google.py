@@ -46,6 +46,9 @@ INPUT_IMAGE_TOKENS = pricing.REFERENCE_TOKENS[CATALOGUE_ID]
 # Layers think at the highest level; the first real order took about 12,000 tokens.
 _LAYER_THINKING = 20 * pricing.THINKING_ALLOWANCE
 MAX_LAYERS = 6  # with the background
+# Characters an order adds to the prompt at most: the instructions below, with
+# every layer or object named (60 characters each).
+OWN_WORDS = 2000
 MAX_OBJECTS = 6  # cut out in one order
 _SVG_IMAGES = 6
 

@@ -698,8 +698,19 @@ async def estimate_cost(request: Request, req: CostEstimateRequest):
     passed through; this turns it into a number the client can show before the
     user commits to a run. Token-priced models return usd=null with a reason
     rather than a guessed figure.
+
+    ``usd`` is the likely price, ``max_usd`` what the order is held against:
+    with this much as max_cost_usd it goes through. None: no cap can be kept.
     """
     user = require_studio_privilege(request)
+    result = await _estimate_for(user, req)
+    # Only new videos and Google's images have a ceiling of their own, the
+    # rest is priced the same way before and with the order.
+    result.setdefault("max_usd", result["usd"])
+    return result
+
+
+async def _estimate_for(user, req: CostEstimateRequest) -> Dict[str, Any]:
     if req.operation == "upscale_video":
         from routes.studio import studio_upscale
         if not req.source_video_id:
@@ -719,8 +730,6 @@ async def _google_catalogue():
 
 async def _estimate_source_video(user, req: CostEstimateRequest) -> Dict[str, Any]:
     """The most editing or really continuing this video can cost."""
-    from routes.studio.studio_pricing import video_cost_ceiling
-
     if not req.source_video_id:
         raise HTTPException(422, "source_video_id is required to price this")
     db = SessionLocal()
@@ -743,11 +752,7 @@ async def _estimate_source_video(user, req: CostEstimateRequest) -> Dict[str, An
     payload = validate_payload_params({
         **params, "input_references": [{"type": "video_url"}] + [{"type": "image_url"}] * max(0, req.reference_image_count),
     }, constraints)
-    result = video_cost_ceiling(
-        constraints.get("pricing_skus"), payload,
-        supported_durations=constraints.get("supported_durations"), source_duration=seconds,
-        default_resolution=constraints.get("default_resolution"),
-    )
+    result = _video_ceiling(payload, constraints, seconds)
     return {**result, "model": req.model, "duration": payload.get("duration") or seconds, "currency": "USD"}
 
 
@@ -800,9 +805,13 @@ async def _estimate(req: CostEstimateRequest) -> Dict[str, Any]:
         inputs = {"inpaint": 2, "generate": 0, "cutout": 2 if req.object_count else 1}.get(req.operation, 1)
         if req.operation in ("inpaint", "generate"):
             inputs += max(0, req.reference_image_count)
+        catalogue = await _google_catalogue()
+
+        def price(prompt):
+            return google.estimate(req.operation, size, inputs, prompt, req.layer_count, catalogue, objects)
         return {
-            **google.estimate(
-                req.operation, size, inputs, req.prompt, req.layer_count, await _google_catalogue(), objects),
+            **price(req.prompt),
+            "max_usd": price(req.prompt + " " * google.OWN_WORDS)["usd"],
             "model": google.GOOGLE_MODEL_ID, "duration": None, "currency": "USD",
         }
 
@@ -839,10 +848,24 @@ async def _estimate(req: CostEstimateRequest) -> Dict[str, Any]:
         reference_image_count=req.reference_image_count,
         is_continuation=req.is_continuation,
     )
+    result["max_usd"] = _new_video_ceiling(req, constraints)["usd"]
     result["model"] = req.model
     result["duration"] = duration
     result["currency"] = "USD"
     return result
+
+
+def _new_video_ceiling(req: CostEstimateRequest, constraints: dict) -> Dict[str, Any]:
+    """The most this new video can cost, from the payload its order would send."""
+    references = [{"type": "image_url"}] * max(0, req.reference_image_count)
+    if req.is_continuation:
+        # The length of the source is not known here: where it counts, the
+        # ceiling is unknown. With source_video_id, extend_video knows it.
+        references.insert(0, {"type": "video_url"})
+    payload = {**_video_settings(req, constraints), "input_references": references}
+    if req.is_continuation and "extend" in (constraints.get("supported_tasks") or []):
+        payload["task"] = "extend"
+    return _video_ceiling(validate_payload_params(payload, constraints), constraints)
 
 
 # model id -> (fetched at, endpoints)
@@ -879,15 +902,18 @@ async def _estimate_photo_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     ))
 
 
-async def _approve_video_cost(payload: Dict[str, Any], constraints: dict, source_duration: Optional[float] = None) -> None:
+def _video_ceiling(payload: Dict[str, Any], constraints: dict, source_duration: Optional[float] = None) -> Dict[str, Any]:
     from routes.studio.studio_pricing import video_cost_ceiling
+    return video_cost_ceiling(
+        constraints.get("pricing_skus"), payload,
+        supported_durations=constraints.get("supported_durations"), source_duration=source_duration,
+        default_resolution=constraints.get("default_resolution"),
+    )
 
+
+async def _approve_video_cost(payload: Dict[str, Any], constraints: dict, source_duration: Optional[float] = None) -> None:
     async def _ceiling():
-        return video_cost_ceiling(
-            constraints.get("pricing_skus"), payload,
-            supported_durations=constraints.get("supported_durations"), source_duration=source_duration,
-            default_resolution=constraints.get("default_resolution"),
-        )
+        return _video_ceiling(payload, constraints, source_duration)
     await approve_cost(_ceiling)
 
 
@@ -1808,6 +1834,27 @@ async def _generate_photo(user, req: PhotoGenRequest):
     finally:
         db.close()
 
+
+def _video_settings(req, constraints: dict) -> Dict[str, Any]:
+    """The settings of a new video that go to the provider.
+
+    Only what the model publishes a list for. Clients carry values over from a
+    previously selected model (a duration from Veo while Aleph is selected,
+    say) and OpenRouter rejects parameters a model does not take;
+    validate_payload_params only clamps against a non-empty list, so an
+    unlisted parameter is dropped here."""
+    settings: Dict[str, Any] = {}
+    if req.duration is not None and constraints.get("supported_durations"):
+        settings["duration"] = req.duration
+    if req.resolution and constraints.get("supported_resolutions"):
+        settings["resolution"] = req.resolution
+    if req.aspect_ratio and constraints.get("supported_aspect_ratios"):
+        settings["aspect_ratio"] = req.aspect_ratio
+    if req.generate_audio is not None and constraints.get("generate_audio"):
+        settings["generate_audio"] = req.generate_audio
+    return settings
+
+
 @router.post("/api/studio/generate/video")
 async def generate_video(request: Request, req: VideoGenRequest):
     user = require_studio_privilege(request)
@@ -1947,26 +1994,8 @@ async def _generate_video(user, req: VideoGenRequest):
         if frame_imgs:
             payload["frame_images"] = frame_imgs
 
-        # The request model accepted these all along, but they never reached
-        # the payload — only extend_video forwarded them — so a client's
-        # duration / resolution / aspect ratio / audio choice was silently
-        # dropped and the provider defaults were used instead.
-        #
-        # Forward only what the model publishes a list for. Clients carry
-        # values over from a previously selected model (a duration from Veo
-        # while Aleph is selected, say) and OpenRouter rejects parameters a
-        # model does not take; validate_payload_params only clamps against a
-        # non-empty list, so an unlisted parameter is dropped here — exactly
-        # what happened before these were forwarded at all.
-        if req.duration is not None and constraints.get("supported_durations"):
-            payload["duration"] = req.duration
-        if req.resolution and constraints.get("supported_resolutions"):
-            payload["resolution"] = req.resolution
-        if req.aspect_ratio and constraints.get("supported_aspect_ratios"):
-            payload["aspect_ratio"] = req.aspect_ratio
-        if req.generate_audio is not None and constraints.get("generate_audio"):
-            payload["generate_audio"] = req.generate_audio
-        elif speakers and constraints.get("generate_audio"):
+        payload.update(_video_settings(req, constraints))
+        if speakers and req.generate_audio is None and constraints.get("generate_audio"):
             payload["generate_audio"] = True
 
         # Validate / correct resolution, aspect_ratio, duration against

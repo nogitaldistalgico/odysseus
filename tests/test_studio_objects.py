@@ -137,6 +137,24 @@ async def test_the_price_counts_every_object(studio):  # noqa: F811
     assert await price() < await price(object_count=1) < await price(object_count=2)
 
 
+async def test_the_highest_price_covers_what_the_order_adds(studio):  # noqa: F811
+    # The order also pays for its own instructions and for every name in them.
+    long = "x" * 60
+    for order, fields in (
+        (g.build_objects(SOURCE, "p", "1K", names=[long] * 6), {"operation": "cutout", "object_count": 6}),
+        (g.build_objects(SOURCE, "p", "1K", mask=_mask((0, 0, 99, 99), (200, 0, 299, 99))),
+         {"operation": "cutout", "object_count": 2}),
+        (g.build_cutout(SOURCE, "p", "1K"), {"operation": "cutout"}),
+        (g.build_layers(SOURCE, "p", "1K", names=[long] * 5), {"operation": "layers", "layer_count": 6}),
+        (g.build_layers(SOURCE, "p", "1K"), {"operation": "layers"}),
+        (g.build_vectorize(SOURCE, "p", "1K"), {"operation": "vectorize"}),
+    ):
+        price = await sr.estimate_cost(_request(), sr.CostEstimateRequest(
+            model="-", resolution="1K", prompt="p", **fields))
+        assert price["usd"] <= price["max_usd"] <= price["usd"] + 0.005
+        assert order.cost["usd"] <= price["max_usd"], fields
+
+
 def test_clients_can_tell_that_it_works(studio):  # noqa: F811
     status = ops.image_ops_status(_request())
     assert status["max_cutout_objects"] == 6 and status["image_import"] is True
