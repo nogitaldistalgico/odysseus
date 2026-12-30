@@ -1616,14 +1616,30 @@ export function mdToHtml(src, opts) {
     return encode ? encode(char) : char;
   }) : text;
 
+  // An order question ends with the complete text of the order, often thousands
+  // of characters: a ```bestelltext directly below ```antworten and ```text is
+  // folded away. Anywhere else it is a normal code block.
+  const foldRun = [];
+  let foldEnd = -1;
+  const foldsAway = (lang, whole, offset, length) => {
+    if (foldEnd < 0 || whole.slice(foldEnd, offset).trim()) foldRun.length = 0;
+    foldRun.push(String(lang || '').toLowerCase());
+    foldEnd = offset + length;
+    return foldRun.slice(-3).join() === 'antworten,text,bestelltext';
+  };
+
   // Widget fences may carry an info string after the language (```widget
   // title="…"), which models add on their own; other fences keep the strict
   // "language, then newline" form so prose like "use ```js for that" stays prose.
   s = commonmark
     ? replaceFencedBlocks(s, renderFence)
-    : s.replace(/```(?:(widget)(?![\w-])([^\n`]*)|(\w+)?)\n([\s\S]*?)```/gi, (match, widgetTag, widgetInfo, fenceLang, code) => (
-      renderFence(widgetTag ? WIDGET_LANG : fenceLang, code, null, match, widgetInfo)
-    ));
+    : s.replace(/```(?:(widget)(?![\w-])([^\n`]*)|(\w+)?)\n([\s\S]*?)```/gi, (match, widgetTag, widgetInfo, fenceLang, code, offset, whole) => {
+      const placeholder = renderFence(widgetTag ? WIDGET_LANG : fenceLang, code, null, match, widgetInfo);
+      if (!notesDialect && !sourceMap && foldsAway(fenceLang, whole, offset, match.length)) {
+        codeBlocks[codeBlocks.length - 1] = `<details class="ody-full-text"><summary>Show full text</summary>${codeBlocks[codeBlocks.length - 1]}</details>`;
+      }
+      return placeholder;
+    });
 
   if (notesDialect) {
     s = s.replace(NOTE_ESCAPE_RE, (match, code, _run, math, ch) => {
