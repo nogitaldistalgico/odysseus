@@ -58,6 +58,10 @@ Code: `routes/endpoint_route_guard.py`, Aufrufe in `routes/chat_routes.py`. Test
 
 Modelle können interaktive Widgets als ```` ```widget ````-Fence ausgeben. Gerendert wird in einer Sandbox-Frame-Seite mit eigener CSP (`static/widget-frame.html`, `WIDGET_FRAME_CSP` in `core/middleware.py`), nicht per srcdoc. Der Prompt wird nur eingespeist, wenn der Client `widgets=true` sendet. Die Basis-Styles in `static/js/widgetDocument.js` bilden auch die `--ody-*`-Variablen des Companion-Formats ab. Code: `static/js/widgets.js`, `static/js/widgetDocument.js`, `src/widget_prompt.py`, `static/css/widgets.css`.
 
+## Chat: Ganzer Text einer Bestellung
+
+Steht ein ```` ```bestelltext ````-Block direkt unter einem ```` ```antworten ````- und einem ```` ```text ````-Block, zeigt der Chat ihn zugeklappt („Show full text“), aufgeklappt vollständig. Überall sonst ist er ein normaler Codeblock. Die gespeicherte Nachricht bleibt unverändert. Während des Streamens steht der Block noch offen. Code: `foldsAway` in `static/js/markdown.js`. Tests: `tests/test_chat_order_text_js.py`.
+
 ## Media Studio: lokale Modelle
 
 Lokale Bild- und Video-Endpunkte (ModelEndpoint `model_type` „image“) erscheinen als `local/<endpoint_id>/<model>`. Die Fähigkeiten kommen von `GET /models` bzw. `/videos/models` des Endpunkts. Lokale Fotos laufen als Hintergrund-Jobs (`job_status` „pending“, Abfrage über `/api/studio/jobs/{id}`), Videos über `<base>/videos`. Code: `routes/studio/studio_routes.py`, `routes/studio/studio_helpers.py`.
@@ -152,18 +156,20 @@ Bearbeiten, Verlängern und Hochrechnen geben dem Anbieter die Vorlage als Link 
 
 - Gelöscht wird sie, wenn der Auftrag fertig, gescheitert oder abgelehnt ist.
 - Ist offen, ob der Auftrag angekommen ist (Zeitüberschreitung, 500), bleibt sie. Solche und nach einem Neustart oder Speicherausfall liegen gebliebene Kopien räumt die Hintergrundschleife weg, sobald sie 90 Minuten alt sind (der Link gilt 30).
-- Kopien aus der Zeit davor heißen `studio_export_…` und werden nicht angefasst.
-- Das fertige Video wird als `<Datei>.delivered` geladen und bleibt so, bis der Auftrag abgeschlossen ist. Wird die Nachbearbeitung unterbrochen, beginnt sie damit von vorn, auch wenn der Link des Anbieters abgelaufen ist.
+- Bricht die Anfrage während des Hochladens ab, wird die Kopie gelöscht, sobald das Hochladen zu Ende ist.
+- Kopien aus der Zeit davor heißen `studio_export_…` und werden nicht angefasst. `python scripts/list_studio_exports.py` listet sie auf und löscht nichts.
+- Das fertige Video wird als `<Datei>.delivered` geladen und bleibt so, bis der Auftrag abgeschlossen ist. Wird die Nachbearbeitung unterbrochen, beginnt sie damit von vorn, auch wenn der Link des Anbieters abgelaufen ist. Gelingt sie 48 Stunden lang nicht, gilt der Auftrag als fertig, das Video bleibt, wie es geliefert wurde, und `error` nennt es. Übrige `.delivered`-Dateien räumt die Hintergrundschleife weg.
+- `GET /api/studio/jobs/{id}` wartet höchstens 8 Sekunden. Dauert die Nachbearbeitung länger, läuft sie im Hintergrund weiter und die Antwort bleibt `pending`.
 
 Tests: `tests/test_studio_exports.py`.
 
 ## Media Studio: Videos hochrechnen
 
-`POST /api/studio/upscale-video` rechnet ein eigenes Video (auch einen geschnittenen Film) mit `black-forest-labs/flux-video-upscale` über OpenRouter auf 1080p hoch (kurze Seite). Felder: `source_video_id`, `resolution` (bisher nur `"1080p"`), dazu `client_request_id`, `max_cost_usd`, `hidden`. Weg und Abfrage wie bei `edit-video`. Code: `routes/studio/studio_upscale.py`.
+`POST /api/studio/upscale-video` rechnet ein eigenes Video (auch einen geschnittenen Film) mit `black-forest-labs/flux-video-upscale` über OpenRouter hoch. Felder: `source_video_id`, `resolution` (`"1080p"`, `"2K"` oder `"4K"`, kurze Seite 1080, 1440 oder 2160), dazu `client_request_id`, `max_cost_usd`, `hidden`. Weg und Abfrage wie bei `edit-video`. Code: `routes/studio/studio_upscale.py`.
 
-- Mit 422 und ohne Kosten abgelehnt: Vorlage schon so groß, mehr als 3-fach, länger als `max_seconds` (300, solange OpenRouter keine Grenze nennt), nicht lesbar.
+- Mit 422 und ohne Kosten abgelehnt: Vorlage schon so groß, mehr als 3-fach, länger als `max_seconds` (300, solange OpenRouter keine Grenze nennt), nicht lesbar, Ergebnis zu groß für die Fotos-App (mehr als 36.864 Makroblöcke, etwa Breitbild 21:9 in 4K).
 - Kommt das Ergebnis ohne Ton oder mit stummer Tonspur (unter -60 dB, die Vorlage darüber), legt das Studio den Ton der Vorlage darunter. Was die Fotos-App nicht nimmt, wird umgewandelt. Scheitert etwas davon, bleibt das bezahlte Video erhalten und `error` nennt es.
-- Preis vorab: `estimate-cost` mit `operation: "upscale_video"`, `source_video_id` (Bildpunkte des Ergebnisses mal aufgerundete Sekunden mal Katalogpreis; es zählt das Längere aus Bild und Datei).
+- Preis vorab: `estimate-cost` mit `operation: "upscale_video"`, `source_video_id`, `resolution` (Bildpunkte des Ergebnisses mal aufgerundete Sekunden mal Katalogpreis; es zählt das Längere aus Bild und Datei).
 - `video_upscale` in `/api/studio/models` sagt, dass der Server es kann. Nötig sind ffmpeg, OpenRouter-Schlüssel und der S3-Speicher.
 - Die Doku von OpenRouter (gelesen am 29.12.2026) nennt weder Höchstlänge noch Ton oder Format des Ergebnisses. Ein echter Auftrag am 30.12.2026 lief samt Ton durch; die Grenzen sind nicht ausgemessen.
 
