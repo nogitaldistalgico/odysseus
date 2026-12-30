@@ -41,7 +41,8 @@ _PRICE_SKU = "cents_per_megapixel_second_precise"
 _SYNC_TOLERANCE = 0.1  # seconds the picture may differ before the sound is off
 _MUTE_DB = -60.0  # a track whose loudest sample is below this cannot be heard
 _MAX_LEVEL = 52
-_MAX_MACROBLOCKS = 36864  # of a picture in H.264 level 5.2, e.g. 4096x2304
+# What H.264 level 5.2 allows for one picture (e.g. 4096x2304) and per second.
+_MAX_MACROBLOCKS, _MAX_MACROBLOCK_RATE = 36864, 2_073_600
 
 
 class VideoUpscaleRequest(PaidRequest):
@@ -86,9 +87,11 @@ def _plan(constraints: Dict[str, Any], info: Dict[str, Any], resolution: str) ->
     if factor > MAX_FACTOR:
         raise _refuse(f"{resolution} is more than {MAX_FACTOR} times {width}x{height}.")
     size = {"width": round(width * factor), "height": round(height * factor)}
-    if math.ceil(size["width"] / 16) * math.ceil(size["height"] / 16) > _MAX_MACROBLOCKS:
-        # Wide films in 4K: paid for, and then no phone would take the file.
-        raise _refuse(f"{resolution} would be {size['width']}x{size['height']}, too large for the Photos app.")
+    # Wide or very fast films in 4K: paid for, and then no phone takes the file.
+    blocks, fps = math.ceil(size["width"] / 16) * math.ceil(size["height"] / 16), info.get("average_fps") or 0
+    if blocks > _MAX_MACROBLOCKS or blocks * fps > _MAX_MACROBLOCK_RATE:
+        raise _refuse(f"{resolution} would be {size['width']}x{size['height']}"
+                      f"{f' at {fps:.0f} frames per second' if fps else ''}, too much for the Photos app.")
     most = _max_seconds(constraints)
     if info["duration"] > most + 0.2:
         raise _refuse(f"Videos of up to {most:g} s can be upscaled; this one has {info['duration']:.1f} s.")

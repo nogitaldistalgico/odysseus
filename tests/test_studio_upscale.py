@@ -184,6 +184,7 @@ async def test_the_factor_comes_from_the_shorter_side(studio, size, resolution, 
     ({"width": 640, "height": 360}, {"resolution": "2K"}),  # four times
     ({"width": 1278, "height": 718}, {"resolution": "4K"}),  # a little more than three times
     ({"width": 2520, "height": 1080}, {"resolution": "4K"}),  # 5040x2160: no phone plays that
+    ({"average_fps": 120.0}, {"resolution": "4K"}),
 ])
 async def test_what_cannot_work_costs_nothing(studio, change, fields):
     studio.info.update(change)
@@ -218,6 +219,13 @@ async def test_the_estimate_is_the_ceiling_of_the_order(studio):
     assert refused["error_code"] == "cost_limit" and studio.posts == studio.uploads == []
     media = _body(await _order(client_request_id="upscale-02", max_cost_usd=0.73))
     assert media["estimated_cost_usd"] == priced["usd"] and len(studio.posts) == 1
+
+
+@pytest.mark.parametrize(("fps", "resolution"), [(60.0, "4K"), (120.0, "2K"), (240.0, "1080p")])
+async def test_fast_films_a_phone_can_play_are_taken(studio, fps, resolution):
+    studio.info.update(average_fps=fps, fps=90000.0)  # the latter: only a time base
+    await _order(resolution=resolution)
+    assert len(studio.posts) == 1
 
 
 @pytest.mark.parametrize(("resolution", "megapixels"), [("1080p", 2.0736), ("2K", 3.6864), ("4K", 8.2944)])

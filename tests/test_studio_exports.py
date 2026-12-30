@@ -4,6 +4,7 @@ when the server stops while working on it. Storage and provider are faked."""
 import asyncio
 import json
 import os
+import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -97,6 +98,7 @@ def world(studio, monkeypatch):  # noqa: F811
     monkeypatch.setattr(s3, "delete_objects", delete)
     monkeypatch.setattr(ex, "_may_be_left", False)
     monkeypatch.setattr(ex, "_next_sweep", 0.0)
+    monkeypatch.setattr(sr, "_converting", asyncio.Lock())
     return state
 
 
@@ -389,21 +391,53 @@ async def _stuck(world, monkeypatch, order):
 @pytest.mark.parametrize("order", [_upscale, _extend])
 async def test_a_job_given_up_keeps_the_video_that_was_delivered(world, monkeypatch, order):
     media, delivered = await _stuck(world, monkeypatch, order)
-    _age(media["id"], 47)
+    _age(media["id"], 200)  # the order is old, the delivery is what counts
+    os.utime(delivered, (time.time() - 47 * 3600,) * 2)
     await sr.finalize_pending_video_jobs()
     assert delivered.read_bytes() == b"new"
-    _age(media["id"], 49)
+    os.utime(delivered, (time.time() - 49 * 3600,) * 2)
     await sr.finalize_pending_video_jobs()
     done = await sr.check_video_job(_request(), media["id"])
     assert done["job_status"] == "completed" and "delivered" in done["error"]
     assert done["source_media_id"] == "stv_six" and _file(world, media) == b"new" and not delivered.exists()
 
 
+async def test_an_old_order_with_a_fresh_delivery_is_still_finished(world, monkeypatch):
+    set_cost = sr._set_cost
+    media, delivered = await _stuck(world, monkeypatch, _upscale)
+    _age(media["id"], 200)
+    monkeypatch.setattr(sr, "_set_cost", set_cost)
+    assert await sr.finalize_pending_video_jobs() == 1
+    done = await sr.check_video_job(_request(), media["id"])
+    assert (done["job_status"], done["error"], world.downloads) == ("completed", None, 1) and not delivered.exists()
+
+
+async def test_a_long_conversion_does_not_hold_up_the_other_videos(world, monkeypatch):
+    go_on, running, most = asyncio.Event(), [], []
+
+    async def slow(path, source):
+        running.append(path)
+        most.append(len(running))
+        await go_on.wait()
+        running.remove(path)
+    monkeypatch.setattr(up, "finish", slow)
+    monkeypatch.setattr(sr, "_POLL_WAIT_SECONDS", 0.05)
+    long, also_long, edited = _body(await _upscale()), _body(await _upscale()), _body(await _edit())
+    assert await sr.finalize_pending_video_jobs() == 1
+    assert (await sr.check_video_job(_request(), edited["id"]))["job_status"] == "completed"
+    go_on.set()
+    await asyncio.gather(*sr._finalising.values())
+    for media in (long, also_long):
+        assert (await sr.check_video_job(_request(), media["id"]))["job_status"] == "completed"
+    assert most == [1, 1]
+
+
 async def test_leftovers_of_finished_and_unknown_jobs_go(world):
     media = _body(await _upscale())
     await sr.check_video_job(_request(), media["id"])
     folder = world.studio.media
-    names = [f"{media['id']}.mp4.delivered", "stv_gone.mp4.delivered", "stv_gone.mp4.delivered.part"]
+    names = [f"{media['id']}.mp4.delivered", "stv_gone.mp4.delivered", "stv_gone.mp4.delivered.part",
+             f"{media['id']}.mp4.fit.mp4", f"{media['id']}.mp4.sound.mp4"]
     for name in names:
         (folder / name).write_bytes(b"old")
     await sr.finalize_pending_video_jobs()

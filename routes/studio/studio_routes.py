@@ -2149,18 +2149,20 @@ async def _generate_thumbnail(media: StudioMedia) -> Optional[str]:
 # file fit in; converting a large one goes on without the client.
 _POLL_WAIT_SECONDS = 8.0
 _finalising: Dict[str, asyncio.Task] = {}
+# One conversion at a time: a large video takes all the processor there is.
+_converting = asyncio.Lock()
 
 
-async def _finalize_within(media_id: str, seconds: float) -> None:
+async def _finalize_within(media_id: str, seconds: float) -> bool:
     """Work on a job for up to *seconds*; what takes longer continues in the
-    background. Requests that come meanwhile wait for the same work."""
+    background. Whoever comes meanwhile waits for the same work. Returns whether
+    the job is over."""
     task = _finalising.get(media_id)
     if task is None:
         task = _finalising[media_id] = asyncio.create_task(finalize_video_job(media_id))
         task.add_done_callback(lambda _: _finalising.pop(media_id, None))
     done, _ = await asyncio.wait({task}, timeout=seconds)
-    if done:
-        task.result()
+    return bool(done) and task.result()
 
 
 async def _download(client, url: str, headers, target: str) -> int:
@@ -2353,8 +2355,9 @@ async def _finalize_video_job(media_id: str) -> bool:
             if m.generation_mode == "upscale":
                 from routes.studio import studio_upscale
                 origin = db.query(StudioMedia).filter(StudioMedia.id == m.source_media_id).first()
-                m.error = await studio_upscale.finish(
-                    filepath, os.path.join(STUDIO_MEDIA_DIR, origin.filename) if origin else None)
+                async with _converting:
+                    m.error = await studio_upscale.finish(
+                        filepath, os.path.join(STUDIO_MEDIA_DIR, origin.filename) if origin else None)
 
             # Deferred concatenation for extend jobs.
             if m.source_media_id and str(m.source_media_id).endswith(":concat"):
@@ -2371,7 +2374,8 @@ async def _finalize_video_job(media_id: str) -> bool:
                             concat_path = os.path.join(
                                 STUDIO_MEDIA_DIR, f"stv_{uuid.uuid4().hex[:12]}.mp4"
                             )
-                            await concatenate_videos(source_path, filepath, concat_path)
+                            async with _converting:
+                                await concatenate_videos(source_path, filepath, concat_path)
                             os.replace(concat_path, filepath)
                             logger.info("Concatenated extended video for %s", m.id)
                         except Exception as e:
@@ -2412,33 +2416,40 @@ async def _finalize_video_job(media_id: str) -> bool:
             db.close()
 
 
-def _clear_deliveries(db, cutoff: datetime) -> None:
-    """What is left of deliveries nobody works on any more. The job of one that
-    is still pending after *cutoff* is given up: the video is paid for, so it is
-    kept as it was delivered."""
-    try:
-        names = [n for n in os.listdir(STUDIO_MEDIA_DIR) if n.endswith((".delivered", ".delivered.part"))]
-    except OSError:
-        return
-    for name in names:
-        filename, complete = name.split(".delivered")[0], name.endswith(".delivered")
+# What the work on a delivered video leaves when it is cut off: the delivery
+# itself, and results studio_upscale had not finished writing.
+_LEFTOVER = re.compile(r"(stv_.+?)\.(delivered|delivered\.part|fit\.mp4|sound\.mp4)")
+
+
+def _clear_deliveries(db, max_age_hours: int) -> List[str]:
+    """Remove what is left of deliveries nobody works on any more. Returns the
+    pending jobs whose video is here and still to be finished. When that has not
+    worked for *max_age_hours* since the delivery, the job is given up: the video
+    is paid for, so it is kept as it was delivered."""
+    unfinished = []
+    for name in os.listdir(STUDIO_MEDIA_DIR):
+        match = _LEFTOVER.fullmatch(name)
+        if not match:
+            continue
+        filename, kind = match.groups()
         path = os.path.join(STUDIO_MEDIA_DIR, name)
         m = db.query(StudioMedia).filter(StudioMedia.filename == filename).first()
         if m is not None and _job_lock(m.id).locked():
             continue
-        if m is not None and m.job_status == "pending":
-            if m.created_at is None or m.created_at >= cutoff:
+        if m is not None and m.job_status == "pending" and kind == "delivered":
+            if time.time() - os.path.getmtime(path) < max_age_hours * 3600:
+                unfinished.append(m.id)
                 continue
-            if complete:
-                # Not moved: both names may be the same data, and then a move
-                # does nothing.
-                _start_from(path, os.path.join(STUDIO_MEDIA_DIR, filename))
-                m.source_media_id = str(m.source_media_id).split(":")[0] if m.source_media_id else None
-                m.file_size = os.path.getsize(os.path.join(STUDIO_MEDIA_DIR, filename))
-                m.job_status = "completed"
-                m.error = "The video could not be finished; it is as the provider delivered it."
-                db.commit()
+            # Not moved: both names may be the same data, and then a move
+            # does nothing.
+            _start_from(path, os.path.join(STUDIO_MEDIA_DIR, filename))
+            m.source_media_id = str(m.source_media_id).split(":")[0] if m.source_media_id else None
+            m.file_size = os.path.getsize(os.path.join(STUDIO_MEDIA_DIR, filename))
+            m.job_status = "completed"
+            m.error = "The video could not be finished; it is as the provider delivered it."
+            db.commit()
         os.remove(path)
+    return unfinished
 
 
 async def finalize_pending_video_jobs(max_age_hours: int = 48) -> int:
@@ -2451,8 +2462,9 @@ async def finalize_pending_video_jobs(max_age_hours: int = 48) -> int:
         await voices.sweep()
         await exports.sweep()
         cutoff = datetime.utcnow() - timedelta(hours=max_age_hours)
+        delivered = []
         try:
-            _clear_deliveries(db, cutoff)
+            delivered = _clear_deliveries(db, max_age_hours)
         except Exception:
             db.rollback()
             logger.exception("Left-over deliveries could not be cleared")
@@ -2464,6 +2476,7 @@ async def finalize_pending_video_jobs(max_age_hours: int = 48) -> int:
             .all()
         )
         ids = [r[0] for r in rows]
+        ids += [i for i in delivered if i not in ids]
     finally:
         db.close()
     for stale in [k for k in _job_queue_positions if k not in ids]:
@@ -2472,7 +2485,7 @@ async def finalize_pending_video_jobs(max_age_hours: int = 48) -> int:
     done = 0
     for media_id in ids:
         try:
-            if await finalize_video_job(media_id):
+            if await _finalize_within(media_id, _POLL_WAIT_SECONDS):
                 done += 1
         except Exception:
             logger.debug("Finaliser skipped %s", media_id, exc_info=True)

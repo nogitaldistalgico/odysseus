@@ -96,6 +96,11 @@ async def get_video_info(video_path: str) -> dict:
                 num, den = fps_str.split("/")
                 if int(den) != 0:
                     info["fps"] = float(num) / float(den)
+            # What really plays per second; the one above can be a mere time
+            # base when the rate varies.
+            num, _, den = str(video_stream.get("avg_frame_rate") or "").partition("/")
+            if num.isdigit() and den.isdigit() and int(den):
+                info["average_fps"] = int(num) / int(den)
                     
         return info
     except Exception as e:
