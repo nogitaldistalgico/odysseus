@@ -278,6 +278,35 @@ async def test_a_loaded_video_is_used_again_when_the_link_has_expired(world, mon
     assert sorted(p.name for p in world.studio.media.iterdir() if media["id"] in p.name) == [f"{media['id']}.mp4"]
 
 
+@pytest.mark.parametrize(("order", "note"), [
+    (_edit, None), (_upscale, None), (_upscale, "The sound of the source could not be added.")])
+async def test_a_finished_video_does_not_carry_an_old_error(world, monkeypatch, order, note):
+    media = _body(await order())
+    world.download_status = 502
+    waiting = await sr.check_video_job(_request(), media["id"])
+    assert waiting["job_status"] == "pending" and "502" in waiting["error"]
+
+    async def finish(path, source):
+        return note
+    monkeypatch.setattr(up, "finish", finish)
+    world.download_status = 200
+    done = await sr.check_video_job(_request(), media["id"])
+    assert (done["job_status"], done["error"]) == ("completed", note)
+
+
+async def test_what_did_not_work_is_still_told_after_an_earlier_attempt(world, monkeypatch):
+    media = _body(await _extend())
+    world.download_status = 502
+    await sr.check_video_job(_request(), media["id"])
+
+    async def broken(*args):
+        raise RuntimeError("no space")
+    monkeypatch.setattr(sr, "concatenate_videos", broken)
+    world.download_status = 200
+    done = await sr.check_video_job(_request(), media["id"])
+    assert done["job_status"] == "completed" and "joining it to the source failed: no space" in done["error"]
+
+
 async def test_a_continuation_is_not_joined_twice(world, monkeypatch):
     media = _body(await _extend())
     set_cost = sr._set_cost

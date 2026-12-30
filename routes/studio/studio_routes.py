@@ -2352,11 +2352,14 @@ async def _finalize_video_job(media_id: str) -> bool:
 
             await asyncio.to_thread(_start_from, delivered, filepath)
 
+            # What to tell about the finished video. It replaces the reason an
+            # earlier attempt left in m.error, also when there is nothing to tell.
+            note = None
             if m.generation_mode == "upscale":
                 from routes.studio import studio_upscale
                 origin = db.query(StudioMedia).filter(StudioMedia.id == m.source_media_id).first()
                 async with _converting:
-                    m.error = await studio_upscale.finish(
+                    note = await studio_upscale.finish(
                         filepath, os.path.join(STUDIO_MEDIA_DIR, origin.filename) if origin else None)
 
             # Deferred concatenation for extend jobs.
@@ -2380,7 +2383,7 @@ async def _finalize_video_job(media_id: str) -> bool:
                             logger.info("Concatenated extended video for %s", m.id)
                         except Exception as e:
                             logger.warning("Concatenation failed, keeping segment: %s", e)
-                            m.error = f"Extension generated, but joining it to the source failed: {e}"
+                            note = f"Extension generated, but joining it to the source failed: {e}"
                 m.source_media_id = real_source_id
 
             if is_ffmpeg_available():
@@ -2392,6 +2395,7 @@ async def _finalize_video_job(media_id: str) -> bool:
 
             m.file_size = os.path.getsize(filepath)
             m.job_status = "completed"
+            m.error = note
             _set_cost(m, reported_cost(data))
             db.commit()
             os.remove(delivered)
