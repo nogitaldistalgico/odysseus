@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 MODEL = "black-forest-labs/flux-video-upscale"
 UPSCALE_MODE = "upscale"  # generation_mode of the results
-RESOLUTIONS = {"1080p": 1080}  # the shorter side; 2K and 4K are still to come
+RESOLUTIONS = {"1080p": 1080, "2K": 1440, "4K": 2160}  # the shorter side
 CREATIVITY = 0  # precise: keeps what is there, and is the cheaper one
 MAX_FACTOR = 3  # what precise mode takes
 MAX_SECONDS = 300  # ours, as long as the catalogue names no limit
@@ -41,11 +41,12 @@ _PRICE_SKU = "cents_per_megapixel_second_precise"
 _SYNC_TOLERANCE = 0.1  # seconds the picture may differ before the sound is off
 _MUTE_DB = -60.0  # a track whose loudest sample is below this cannot be heard
 _MAX_LEVEL = 52
+_MAX_MACROBLOCKS = 36864  # of a picture in H.264 level 5.2, e.g. 4096x2304
 
 
 class VideoUpscaleRequest(PaidRequest):
     source_video_id: str
-    resolution: Literal["1080p"] = "1080p"
+    resolution: Literal["1080p", "2K", "4K"] = "1080p"
     hidden: bool = False
 
 
@@ -84,10 +85,14 @@ def _plan(constraints: Dict[str, Any], info: Dict[str, Any], resolution: str) ->
     factor = math.ceil(target / short * 10000) / 10000
     if factor > MAX_FACTOR:
         raise _refuse(f"{resolution} is more than {MAX_FACTOR} times {width}x{height}.")
+    size = {"width": round(width * factor), "height": round(height * factor)}
+    if math.ceil(size["width"] / 16) * math.ceil(size["height"] / 16) > _MAX_MACROBLOCKS:
+        # Wide films in 4K: paid for, and then no phone would take the file.
+        raise _refuse(f"{resolution} would be {size['width']}x{size['height']}, too large for the Photos app.")
     most = _max_seconds(constraints)
     if info["duration"] > most + 0.2:
         raise _refuse(f"Videos of up to {most:g} s can be upscaled; this one has {info['duration']:.1f} s.")
-    return {"factor": factor, "width": round(width * factor), "height": round(height * factor)}
+    return {"factor": factor, **size}
 
 
 def _cost(constraints: Dict[str, Any], plan: Dict[str, Any], seconds: float) -> Dict[str, Any]:

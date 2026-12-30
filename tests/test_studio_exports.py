@@ -3,6 +3,8 @@ may still fetch it and gone afterwards. Also what happens to a delivered video
 when the server stops while working on it. Storage and provider are faked."""
 import asyncio
 import json
+import os
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
@@ -15,7 +17,7 @@ import routes.studio.studio_routes as sr
 import routes.studio.studio_upscale as up
 import src.s3_utils as s3
 from core.database import StudioMedia
-from tests.test_studio_upscale import ENTRY
+from tests.test_studio_upscale import ENTRY, _Stream
 from tests.test_studio_video_edit import MODELS, WAN, _body, _request, studio  # noqa: F401
 
 POLL = "https://openrouter.ai/api/v1/videos/gen-vid-1"
@@ -51,6 +53,9 @@ def world(studio, monkeypatch):  # noqa: F811
             if state.post_error:
                 raise state.post_error
             return _response(state.post_status, state.answer)
+
+        def stream(self, method, url, headers=None):
+            return _Stream(self, url, headers)
 
         async def get(self, url, headers=None):
             await asyncio.sleep(0)
@@ -215,6 +220,45 @@ def test_after_a_start_the_storage_is_looked_through():
     assert fresh._may_be_left
 
 
+async def test_a_request_cut_off_during_the_upload_leaves_no_copy(world, monkeypatch):
+    # The thread uploads on after the request is gone: only then is there
+    # something to delete.
+    begun, go_on = asyncio.Event(), asyncio.Event()
+
+    async def upload(path, name, expiration=60):
+        begun.set()
+        await go_on.wait()
+        world.stored = name
+        return "https://s3.example/x"
+    monkeypatch.setattr(sr, "upload_video_and_get_presigned_url", upload)
+    request = asyncio.create_task(_upscale())
+    await begun.wait()
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    assert world.deleted == [] and world.posts == []
+    go_on.set()
+    await asyncio.gather(*ex._late)
+    assert world.deleted == [world.stored]
+
+
+async def test_an_upload_that_fails_after_the_request_is_gone_is_cleared_too(world, monkeypatch):
+    begun, go_on = asyncio.Event(), asyncio.Event()
+
+    async def upload(path, name, expiration=60):
+        begun.set()
+        await go_on.wait()
+        raise RuntimeError("storage down")
+    monkeypatch.setattr(sr, "upload_video_and_get_presigned_url", upload)
+    request = asyncio.create_task(_upscale())
+    await begun.wait()
+    request.cancel()
+    await asyncio.wait({request})
+    go_on.set()
+    await asyncio.gather(*ex._late)
+    assert len(world.deleted) == 1
+
+
 # --- The delivered video, when the work on it was interrupted ----------------
 
 async def test_a_loaded_video_is_used_again_when_the_link_has_expired(world, monkeypatch):
@@ -283,3 +327,133 @@ async def test_repeating_a_failed_upscale_does_not_send_it_again(world, failure,
     again = await _upscale(client_request_id="export-002")
     assert first["error_code"] == _body(again)["error_code"] == code
     assert again.headers["X-Studio-Replayed"] == "1" and len(world.posts) == 1
+
+
+async def test_a_long_conversion_does_not_hold_up_the_answer(world, monkeypatch):
+    go_on = asyncio.Event()
+
+    async def slow(path, source):
+        world.finished.append(path)
+        await go_on.wait()
+    monkeypatch.setattr(up, "finish", slow)
+    monkeypatch.setattr(sr, "_POLL_WAIT_SECONDS", 0.05)
+    media = _body(await _upscale())
+    for _ in range(2):
+        waiting = await sr.check_video_job(_request(), media["id"])
+        assert waiting["job_status"] == "pending" and waiting["error"] is None
+    go_on.set()
+    await asyncio.gather(*sr._finalising.values())
+    done = await sr.check_video_job(_request(), media["id"])
+    assert done["job_status"] == "completed" and len(world.finished) == 1 and not sr._finalising
+
+
+async def test_a_client_that_leaves_does_not_stop_the_conversion(world, monkeypatch):
+    begun, go_on = asyncio.Event(), asyncio.Event()
+
+    async def slow(path, source):
+        begun.set()
+        await go_on.wait()
+    monkeypatch.setattr(up, "finish", slow)
+    media = _body(await _upscale())
+    poll = asyncio.create_task(sr.check_video_job(_request(), media["id"]))
+    await begun.wait()
+    poll.cancel()
+    await asyncio.wait({poll})
+    go_on.set()
+    await asyncio.gather(*sr._finalising.values())
+    assert (await sr.check_video_job(_request(), media["id"]))["job_status"] == "completed" and world.downloads == 1
+
+
+# --- What is left of a delivery ----------------------------------------------
+
+def _age(media_id, hours):
+    db = sr.SessionLocal()
+    try:
+        db.get(StudioMedia, media_id).created_at = datetime.utcnow() - timedelta(hours=hours)
+        db.commit()
+    finally:
+        db.close()
+
+
+async def _stuck(world, monkeypatch, order):
+    """A job whose video is there, but whose work never succeeds."""
+    media = _body(await order())
+
+    def stop(*args):
+        raise RuntimeError("no")
+    monkeypatch.setattr(sr, "_set_cost", stop)
+    await sr.check_video_job(_request(), media["id"])
+    return media, world.studio.media / f"{media['id']}.mp4.delivered"
+
+
+@pytest.mark.parametrize("order", [_upscale, _extend])
+async def test_a_job_given_up_keeps_the_video_that_was_delivered(world, monkeypatch, order):
+    media, delivered = await _stuck(world, monkeypatch, order)
+    _age(media["id"], 47)
+    await sr.finalize_pending_video_jobs()
+    assert delivered.read_bytes() == b"new"
+    _age(media["id"], 49)
+    await sr.finalize_pending_video_jobs()
+    done = await sr.check_video_job(_request(), media["id"])
+    assert done["job_status"] == "completed" and "delivered" in done["error"]
+    assert done["source_media_id"] == "stv_six" and _file(world, media) == b"new" and not delivered.exists()
+
+
+async def test_leftovers_of_finished_and_unknown_jobs_go(world):
+    media = _body(await _upscale())
+    await sr.check_video_job(_request(), media["id"])
+    folder = world.studio.media
+    names = [f"{media['id']}.mp4.delivered", "stv_gone.mp4.delivered", "stv_gone.mp4.delivered.part"]
+    for name in names:
+        (folder / name).write_bytes(b"old")
+    await sr.finalize_pending_video_jobs()
+    assert not any((folder / name).exists() for name in names) and _file(world, media) == b"new"
+
+
+async def test_a_delivery_that_is_being_worked_on_stays(world):
+    media = _body(await _upscale())
+    _age(media["id"], 49)
+    part = world.studio.media / f"{media['id']}.mp4.delivered.part"
+    part.write_bytes(b"half")
+    async with sr._job_lock(media["id"]):
+        await sr.finalize_pending_video_jobs()
+        assert part.exists()
+
+
+@pytest.mark.parametrize("link", [os.link, None])
+def test_the_delivered_video_survives_the_work_on_it(tmp_path, monkeypatch, link):
+    if link is None:
+        def refuse(*args):
+            raise OSError("not on this disk")
+        monkeypatch.setattr(os, "link", refuse)
+    delivered, target, new = tmp_path / "a.mp4.delivered", tmp_path / "a.mp4", tmp_path / "new"
+    delivered.write_bytes(b"paid")
+    target.write_bytes(b"half done")
+    sr._start_from(str(delivered), str(target))
+    assert target.read_bytes() == b"paid"
+    new.write_bytes(b"converted")
+    os.replace(new, target)
+    assert delivered.read_bytes() == b"paid" and target.read_bytes() == b"converted"
+
+
+# --- Copies from before, list only -------------------------------------------
+
+def test_the_list_of_old_copies_deletes_nothing(monkeypatch, capsys):
+    from scripts import list_studio_exports
+    asked = []
+
+    class Storage:  # has no way to delete
+        def get_paginator(self, name):
+            assert name == "list_objects_v2"
+            return self
+
+        def paginate(self, Bucket, Prefix):
+            asked.append((Bucket, Prefix))
+            yield {"Contents": [{"Key": "studio_export_a.mp4", "Size": 3_000_000, "LastModified": datetime(2026, 12, 1)}]}
+            yield {}
+    monkeypatch.setattr(s3, "_get_s3_client", Storage)
+    monkeypatch.setenv("S3_BUCKET_NAME", "bucket")
+    list_studio_exports.main()
+    out = capsys.readouterr().out
+    assert asked == [("bucket", "studio_export_")]
+    assert "studio_export_a.mp4" in out and "2026-12-01" in out and "1 files, 3.0 MB" in out

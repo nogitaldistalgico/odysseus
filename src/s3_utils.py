@@ -95,6 +95,20 @@ async def delete_older(prefix: str, seconds: float) -> int:
     return await asyncio.to_thread(_sync_delete_older, prefix, seconds)
 
 
+def _sync_list_objects(prefix: str) -> list:
+    client, bucket = _get_s3_client(), os.environ.get("S3_BUCKET_NAME")
+    return [
+        (item["Key"], item["Size"], item["LastModified"])
+        for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
+        for item in page.get("Contents") or []
+    ]
+
+
+async def list_objects(prefix: str) -> list:
+    """``(name, bytes, date)`` of every file below *prefix*."""
+    return await asyncio.to_thread(_sync_list_objects, prefix)
+
+
 async def upload_video_and_get_presigned_url(filepath: str, object_name: str, expiration: int = 60) -> str:
     """
     Asynchronously upload a local video file to S3 and return a secure presigned HTTPS URL.

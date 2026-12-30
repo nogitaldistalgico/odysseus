@@ -2145,6 +2145,54 @@ async def _generate_thumbnail(media: StudioMedia) -> Optional[str]:
         return None
 
 
+# How long a request waits for a job. Polling the provider and fetching a small
+# file fit in; converting a large one goes on without the client.
+_POLL_WAIT_SECONDS = 8.0
+_finalising: Dict[str, asyncio.Task] = {}
+
+
+async def _finalize_within(media_id: str, seconds: float) -> None:
+    """Work on a job for up to *seconds*; what takes longer continues in the
+    background. Requests that come meanwhile wait for the same work."""
+    task = _finalising.get(media_id)
+    if task is None:
+        task = _finalising[media_id] = asyncio.create_task(finalize_video_job(media_id))
+        task.add_done_callback(lambda _: _finalising.pop(media_id, None))
+    done, _ = await asyncio.wait({task}, timeout=seconds)
+    if done:
+        task.result()
+
+
+async def _download(client, url: str, headers, target: str) -> int:
+    """Fetch *url* into *target* without holding it in memory. Returns the
+    status; the file is only there, and complete, after a 200."""
+    part = f"{target}.part"
+    try:
+        async with client.stream("GET", url, headers=headers) as resp:
+            if resp.status_code != 200:
+                return resp.status_code
+            with open(part, "wb") as f:
+                async for chunk in resp.aiter_bytes():
+                    f.write(chunk)
+        os.replace(part, target)
+        return 200
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+
+
+def _start_from(delivered: str, filepath: str) -> None:
+    """Put the delivered video where the work on it begins. A second name for
+    the same data where the disk allows it: every step after this writes a new
+    file and moves it over *filepath*, so the delivered one stays as it is."""
+    if os.path.exists(filepath):
+        os.remove(filepath)
+    try:
+        os.link(delivered, filepath)
+    except OSError:
+        shutil.copyfile(delivered, filepath)
+
+
 async def finalize_video_job(media_id: str) -> bool:
     """Poll one pending video job, see _finalize_video_job. When it is over,
     also if it failed, the copies in the storage are deleted: recordings sent
@@ -2290,19 +2338,17 @@ async def _finalize_video_job(media_id: str) -> bool:
                         req_headers = local_job_headers(db, m.model, m.owner, url_data) or None
                     else:
                         req_headers = headers if "openrouter.ai" in url_data else None
-                    vid_resp = await client.get(url_data, headers=req_headers)
-                    if local and vid_resp.status_code != 200:
+                    status_code = await _download(client, url_data, req_headers, delivered)
+                    if local and status_code != 200:
                         m.job_status = "failed"
                         m.error_code = failed_code
-                        m.error = f"Downloading the finished video from the local server failed ({vid_resp.status_code})."
+                        m.error = f"Downloading the finished video from the local server failed ({status_code})."
                         db.commit()
                         return True
-                    vid_resp.raise_for_status()
-                    with open(f"{delivered}.part", "wb") as f:
-                        f.write(vid_resp.content)
-                    os.replace(f"{delivered}.part", delivered)
+                    if status_code != 200:
+                        raise RuntimeError(f"Downloading the finished video failed ({status_code}).")
 
-            shutil.copyfile(delivered, filepath)
+            await asyncio.to_thread(_start_from, delivered, filepath)
 
             if m.generation_mode == "upscale":
                 from routes.studio import studio_upscale
@@ -2366,6 +2412,35 @@ async def _finalize_video_job(media_id: str) -> bool:
             db.close()
 
 
+def _clear_deliveries(db, cutoff: datetime) -> None:
+    """What is left of deliveries nobody works on any more. The job of one that
+    is still pending after *cutoff* is given up: the video is paid for, so it is
+    kept as it was delivered."""
+    try:
+        names = [n for n in os.listdir(STUDIO_MEDIA_DIR) if n.endswith((".delivered", ".delivered.part"))]
+    except OSError:
+        return
+    for name in names:
+        filename, complete = name.split(".delivered")[0], name.endswith(".delivered")
+        path = os.path.join(STUDIO_MEDIA_DIR, name)
+        m = db.query(StudioMedia).filter(StudioMedia.filename == filename).first()
+        if m is not None and _job_lock(m.id).locked():
+            continue
+        if m is not None and m.job_status == "pending":
+            if m.created_at is None or m.created_at >= cutoff:
+                continue
+            if complete:
+                # Not moved: both names may be the same data, and then a move
+                # does nothing.
+                _start_from(path, os.path.join(STUDIO_MEDIA_DIR, filename))
+                m.source_media_id = str(m.source_media_id).split(":")[0] if m.source_media_id else None
+                m.file_size = os.path.getsize(os.path.join(STUDIO_MEDIA_DIR, filename))
+                m.job_status = "completed"
+                m.error = "The video could not be finished; it is as the provider delivered it."
+                db.commit()
+        os.remove(path)
+
+
 async def finalize_pending_video_jobs(max_age_hours: int = 48) -> int:
     """Finalise every still-pending video job. Driven by the background loop,
     which also fails local photo jobs a restart cut off."""
@@ -2376,6 +2451,11 @@ async def finalize_pending_video_jobs(max_age_hours: int = 48) -> int:
         await voices.sweep()
         await exports.sweep()
         cutoff = datetime.utcnow() - timedelta(hours=max_age_hours)
+        try:
+            _clear_deliveries(db, cutoff)
+        except Exception:
+            db.rollback()
+            logger.exception("Left-over deliveries could not be cleared")
         rows = (
             db.query(StudioMedia.id)
             .filter(StudioMedia.media_type == "video")
@@ -2419,8 +2499,9 @@ async def check_video_job(request: Request, media_id: str):
         db.close()
 
     # Whoever gets there first finalises; the lock keeps the background loop
-    # and this request from doing the work twice.
-    await finalize_video_job(media_id)
+    # and this request from doing the work twice. While a long conversion runs,
+    # the answer is that the job is still pending.
+    await _finalize_within(media_id, _POLL_WAIT_SECONDS)
 
     db = SessionLocal()
     try:

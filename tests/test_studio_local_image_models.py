@@ -38,6 +38,7 @@ from sqlalchemy.orm import sessionmaker
 import routes.studio.studio_helpers as sh
 import routes.studio.studio_routes as sr
 from core.database import Base, ModelEndpoint, StudioCharacter, StudioMedia
+from tests.test_studio_upscale import _Stream
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 LOCAL_ID = "local/img1/flux3-klein"
@@ -485,6 +486,9 @@ def _patch_video_client(monkeypatch, captured, poll_answers=()):
             if url == MP4_URL:
                 return httpx.Response(200, request=req, content=b"mp4-bytes")
             return httpx.Response(404, request=req)
+
+        def stream(self, method, url, headers=None):
+            return _Stream(self, url, headers)
 
         async def post(self, url, json=None, headers=None):
             captured.setdefault("calls", []).append(("POST", url, headers, json))

@@ -9,6 +9,7 @@ dead anyway.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -30,6 +31,7 @@ _SWEEP_EVERY = 600.0
 
 _may_be_left = True  # copies in the storage; unknown after a start
 _next_sweep = 0.0
+_late: set = set()  # deletions that wait for an upload to end
 
 
 class Copy:
@@ -40,12 +42,15 @@ class Copy:
         self.name = f"{PREFIX}{uuid.uuid4().hex}{extension.lower()}"
         self.keep = False
         self._stored = False
+        self._upload = None
 
     async def upload(self, path: str) -> str:
         global _may_be_left
         # Before the upload: it may get there and still raise.
         self._stored = _may_be_left = True
-        return await studio.upload_video_and_get_presigned_url(path, self.name, LINK_SECONDS)
+        self._upload = asyncio.ensure_future(
+            studio.upload_video_and_get_presigned_url(path, self.name, LINK_SECONDS))
+        return await asyncio.shield(self._upload)
 
     async def send(self, order):
         """Await the paid *order*. Unless the answer says that nothing was made,
@@ -58,8 +63,22 @@ class Copy:
             raise
 
     async def close(self) -> None:
-        if self._stored and not self.keep:
-            await _delete(self.name)
+        if not self._stored or self.keep:
+            return
+        if self._upload is not None and not self._upload.done():
+            # The request was cut off, the thread uploads on: deleting now
+            # would come too early.
+            task = asyncio.create_task(self._delete_after_upload())
+            _late.add(task)
+            task.add_done_callback(_late.discard)
+            return
+        await _delete(self.name)
+
+    async def _delete_after_upload(self) -> None:
+        await asyncio.wait({self._upload})
+        if not self._upload.cancelled():
+            self._upload.exception()  # read, or asyncio reports it as lost
+        await _delete(self.name)
 
 
 async def _delete(name: str) -> bool:

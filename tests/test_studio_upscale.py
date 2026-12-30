@@ -39,6 +39,24 @@ FILM = {"duration": 10.0, "video_duration": 10.0, "width": 1280, "height": 720, 
 POLL = "https://openrouter.ai/api/v1/videos/gen-vid-9"
 
 
+class _Stream:
+    """client.stream() on top of a fake client's get()."""
+
+    def __init__(self, client, url, headers):
+        self._args = client, url, headers
+
+    async def __aenter__(self):
+        client, url, headers = self._args
+        resp = await client.get(url, headers=headers)
+
+        async def chunks():
+            yield resp.content
+        return SimpleNamespace(status_code=resp.status_code, aiter_bytes=chunks)
+
+    async def __aexit__(self, *exc):
+        return False
+
+
 @pytest.fixture
 def studio(monkeypatch, tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path}/studio.db")
@@ -70,6 +88,9 @@ def studio(monkeypatch, tmp_path):
         async def post(self, url, json=None, headers=None):
             state.posts.append(json)
             return SimpleNamespace(status_code=202, text="", json=lambda: state.answer)
+
+        def stream(self, method, url, headers=None):
+            return _Stream(self, url, headers)
 
         async def get(self, url, headers=None):
             if url == POLL:
@@ -144,6 +165,8 @@ async def test_the_order_is_what_the_guide_describes(studio):
 @pytest.mark.parametrize(("size", "resolution", "factor"), [
     ((1280, 720), "1080p", 1.5), ((720, 1280), "1080p", 1.5), ((640, 360), "1080p", 3.0),
     ((848, 480), "1080p", 2.25), ((1470, 630), "1080p", 1.7143),
+    ((1280, 720), "2K", 2.0), ((1920, 1080), "2K", 1.3334), ((854, 480), "2K", 3.0),
+    ((1280, 720), "4K", 3.0), ((1080, 1920), "4K", 2.0), ((1470, 630), "2K", 2.2858),
 ])
 async def test_the_factor_comes_from_the_shorter_side(studio, size, resolution, factor):
     studio.info.update(width=size[0], height=size[1])
@@ -157,6 +180,10 @@ async def test_the_factor_comes_from_the_shorter_side(studio, size, resolution, 
     ({"width": 480, "height": 270}, {}),               # four times
     ({"duration": 301.0, "video_duration": 301.0}, {}),     # too long
     ({"width": None}, {}),                             # unreadable
+    ({"width": 2560, "height": 1440}, {"resolution": "2K"}),
+    ({"width": 640, "height": 360}, {"resolution": "2K"}),  # four times
+    ({"width": 1278, "height": 718}, {"resolution": "4K"}),  # a little more than three times
+    ({"width": 2520, "height": 1080}, {"resolution": "4K"}),  # 5040x2160: no phone plays that
 ])
 async def test_what_cannot_work_costs_nothing(studio, change, fields):
     studio.info.update(change)
@@ -191,6 +218,20 @@ async def test_the_estimate_is_the_ceiling_of_the_order(studio):
     assert refused["error_code"] == "cost_limit" and studio.posts == studio.uploads == []
     media = _body(await _order(client_request_id="upscale-02", max_cost_usd=0.73))
     assert media["estimated_cost_usd"] == priced["usd"] and len(studio.posts) == 1
+
+
+@pytest.mark.parametrize(("resolution", "megapixels"), [("1080p", 2.0736), ("2K", 3.6864), ("4K", 8.2944)])
+async def test_the_price_follows_the_pixels_of_the_result(studio, resolution, megapixels):
+    priced = await _estimate(resolution=resolution)
+    assert priced["usd"] == pytest.approx(0.035 * megapixels * 10, abs=0.0001)
+
+
+async def test_an_unknown_size_is_refused(studio):
+    with pytest.raises(ValueError):
+        up.VideoUpscaleRequest(source_video_id="stv_film", resolution="8K")
+    with pytest.raises(HTTPException) as refused:
+        await _estimate(resolution="8K")
+    assert refused.value.status_code == 422
 
 
 async def test_an_unknown_price_does_not_pass_a_cap(studio):
@@ -246,7 +287,7 @@ async def test_the_models_say_whether_it_can_be_done(studio, monkeypatch):
         monkeypatch.setenv(f"S3_{name}", "x")
     assert (await sr.get_studio_models(_request()))["video_upscale"] == {
         "available": True, "model": up.MODEL, "model_name": ENTRY["name"],
-        "resolutions": ["1080p"], "max_factor": 3, "max_seconds": 300}
+        "resolutions": ["1080p", "2K", "4K"], "max_factor": 3, "max_seconds": 300}
     monkeypatch.delenv("S3_BUCKET_NAME")
     assert "video_upscale" not in await sr.get_studio_models(_request())
 
