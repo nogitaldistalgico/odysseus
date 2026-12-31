@@ -41,6 +41,28 @@ Eine Chat-Nachricht läuft nie still über einen anderen Modell-Endpunkt als den
 
 Code: `routes/endpoint_route_guard.py`, Aufrufe in `routes/chat_routes.py`. Tests: `tests/test_endpoint_route_guard.py`.
 
+## Film-Chat live: `/api/film/*`
+
+Ein Assistent hinter einem Durchreich-Modell kann neben `/v1` eine kleine `/film`-API anbieten: einen Ereignisstrom je Chat und ein paar Aufrufe dazu. Odysseus reicht genau diese Aufrufe weiter, alles andere ergibt 404 oder 405:
+
+| Aufruf | Zweck |
+|---|---|
+| `GET /api/film/event?chat=<id>` | Ereignisstrom (SSE), ungepuffert und ohne Lesezeitlimit |
+| `GET /api/film/session/status` | Welche Chats gerade arbeiten |
+| `GET /api/film/session/<id>/message` | Die laufende Runde |
+| `POST /api/film/session/<id>/prompt_async`, `…/abort` | Nachricht senden, anhalten |
+| `GET` und `POST /api/film/session/<id>/board` | Storyboard lesen und ändern |
+
+- **Der Endpunkt hängt nur am angemeldeten Konto**, nie am Chat oder an einer Angabe des Clients. Es zählen eingeschaltete Endpunkte mit einem Durchreich-Modell, die dem Konto selbst gehören. Gemeinsame Endpunkte ohne Besitzer zählen nicht, denn der Assistent erkennt die Person allein am Schlüssel.
+- Ohne eigenen Endpunkt kommt 404. Mehrere eigene mit verschiedener Adresse oder verschiedenem Schlüssel ergeben 503.
+- 401 und 403 des Assistenten werden zu 502, damit ein Client sie nicht für eine abgelaufene Anmeldung hält. Ist er nicht erreichbar, kommt 503. Andere Fehler, auch 404 und 409, bleiben.
+- Bearer-Tokens brauchen das Recht `chat`.
+- Geht der Client, schließt Odysseus auch den Strom zum Assistenten.
+
+Code: `routes/film_routes.py`, `services/film_proxy.py`. Tests: `tests/test_film_relay.py`.
+
+`POST /api/session/<id>/message` nennt in der Antwort zusätzlich die Kennung der gespeicherten Nachricht: `{"status": "ok", "id": "<id>"}`. Wurde der Chat inzwischen gelöscht, fehlt `id`. Tests: `tests/test_add_message_id.py`.
+
 ## API-Tokens für Companion-Clients
 
 - Kalender, Notizen, Tasks und Research akzeptieren Bearer-Tokens und arbeiten im Namen des Token-Besitzers (`require_user_api_aware` in `src/auth_helpers.py`). Upstream lässt dort keine Tokens zu.
