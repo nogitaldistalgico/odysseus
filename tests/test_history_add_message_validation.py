@@ -56,7 +56,9 @@ def test_user_and_assistant_text_are_stored(manager_database, monkeypatch, body,
     sm, _ = manager_database
     sm.create_session(session_id='sid', name='t', endpoint_url='x', model='m', rag=False, owner='u')
 
-    assert add_message(sm, monkeypatch, body) == {'status': 'ok'}
+    answer = add_message(sm, monkeypatch, body)
 
     stored = sm.get_session('sid').history
+    # Fork: the answer also names the stored message.
+    assert answer == {'status': 'ok', 'id': stored[0].metadata['_db_id']}
     assert [(m.role, m.content) for m in stored] == [(role, body['content'])]

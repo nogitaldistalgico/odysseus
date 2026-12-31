@@ -526,10 +526,18 @@ def setup_history_routes(session_manager, upload_handler=None) -> APIRouter:
             if not isinstance(content, str):
                 raise HTTPException(400, "content must be a string")
             metadata = sanitize_client_message_metadata(body.get("metadata"))
+            if metadata:
+                # Set on insert only, so the answer never echoes a caller's id.
+                metadata = {k: v for k, v in metadata.items() if k != "_db_id"}
             _reserve_message_uploads(request, content, metadata)
             msg = ChatMessage(role=role, content=content, metadata=metadata)
             session_manager.add_message(session_id, msg)
-            return {"status": "ok"}
+            result = {"status": "ok"}
+            # Missing when the session was deleted meanwhile: nothing was stored.
+            stored_id = (msg.metadata or {}).get("_db_id")
+            if stored_id:
+                result["id"] = stored_id
+            return result
         except KeyError:
             raise HTTPException(404, "Session not found")
 
