@@ -78,6 +78,7 @@ _PASSIVE_PREFIXES = (
     # treating each reconnect as foreground activity would keep pre-empting
     # background tasks for a stream nobody is actively interacting with.
     "/api/opencode/event",
+    "/api/film/event",
 )
 
 

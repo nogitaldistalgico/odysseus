@@ -257,6 +257,7 @@ _TIMEOUT_EXEMPT_PREFIXES = (
     "/api/fitness_coach/recalculate",  # one LLM call; local models can exceed 45s
     "/api/studio",          # generation requests can take minutes; library/media must not be killed either
     "/api/opencode",        # transparent proxy: SSE event streams + long LLM prompts
+    "/api/film/",           # relay with its own timeouts: SSE event stream
 )
 
 
@@ -1092,6 +1093,10 @@ _oc_router, _oc_config_router = setup_opencode_routes()
 app.include_router(_oc_router)
 app.include_router(_oc_config_router)
 
+# Film chat live view (relay to the user's own passthrough assistant)
+from routes.film_routes import setup_film_routes
+app.include_router(setup_film_routes())
+
 # ========= ROUTES (kept in app.py) =========
 
 @app.get("/")
@@ -1730,6 +1735,11 @@ async def _shutdown_application(application):
         await close_opencode_proxy()
     except Exception as e:
         logger.warning(f"opencode proxy shutdown error: {e}")
+    try:
+        from routes.film_routes import close_film_proxy
+        await close_film_proxy()
+    except Exception as e:
+        logger.warning(f"film proxy shutdown error: {e}")
     # The ASGI loop owns the primary provider client. Close it only after
     # runtime producers have drained, on this same loop.
     try:
